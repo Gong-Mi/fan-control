@@ -1,0 +1,11 @@
+[package]
+name = "fanctld"
+version = "0.2.0"
+edition = "2021"
+
+[profile.release]
+opt-level = "s"
+lto = true
+strip = true
+panic = "abort"
+codegen-units = 1

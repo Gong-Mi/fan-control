@@ -10,7 +10,7 @@ on:
 jobs:
   build:
     runs-on: ubuntu-latest
-    timeout-minutes: 30
+    timeout-minutes: 45
     steps:
       - uses: actions/checkout@v4
 
@@ -20,12 +20,29 @@ jobs:
           distribution: temurin
           java-version: '17'
 
-      - name: Set up Android SDK
+      - name: Set up Android SDK + NDK
         uses: android-actions/setup-android@v3
         with:
-          packages: ''
+          packages: 'ndk;27.0.12077973'
 
-      - name: Unit tests
+      - name: Set up Rust
+        uses: dtolnay/rust-toolchain@stable
+        with:
+          targets: aarch64-linux-android
+
+      - name: Test and build fanctld
+        run: |
+          NDK_DIR=$(ls -d "$ANDROID_HOME"/ndk/* | head -1)
+          echo "NDK: $NDK_DIR"
+          export CARGO_TARGET_AARCH64_LINUX_ANDROID_LINKER="$NDK_DIR/toolchains/llvm/prebuilt/linux-x86_64/bin/aarch64-linux-android21-clang"
+          cargo test --manifest-path native/Cargo.toml
+          cargo build --release --manifest-path native/Cargo.toml --target aarch64-linux-android
+          mkdir -p app/src/main/assets
+          cp native/target/aarch64-linux-android/release/fanctld app/src/main/assets/fanctld
+          file app/src/main/assets/fanctld
+          ls -l app/src/main/assets/fanctld
+
+      - name: Java unit tests
         run: ./gradlew :app:testDebugUnitTest --stacktrace
 
       - name: Build debug APK

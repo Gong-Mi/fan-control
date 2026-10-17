@@ -2,7 +2,7 @@
 
 REDMI K90 Max / Ultra 内置风扇的第三方控制应用，完全重写版。
 
-当前版本：0.1.0（首版，已在 K90 Max / prague 真机验证核心链路）
+当前版本：0.2.0（控制循环已移入 Rust root 守护进程 fanctld）
 
 ## 为什么重写
 
@@ -26,43 +26,47 @@ REDMI K90 Max / Ultra 内置风扇的第三方控制应用，完全重写版。
 ## 新架构
 
 ```
-┌────────────┐   intent    ┌───────────────────────────────┐
-│ MainActivity│───────────▶│ FanService (唯一硬件写入者)     │
-│ CurveActivity│           │  · 1s tick / 单一 HandlerThread│
-│ Settings    │◀───────────│  · 状态机 AUTO / MANUAL / SYSTEM│
-│ Widget      │  Telemetry │  · 曲线 + 步进 + 安全回退       │
-└────────────┘             └──────────────┬────────────────┘
-                                          │
-                     ┌────────────────────┼────────────────────┐
-                     ▼                    ▼                    ▼
-              SpeedSensor            RootShell              Thermal
-        xiaomi.sensor.fan_speed   一条常驻 su 进程      按 type 归类槽位
-        （无需 root，200ms）      命令带序号与超时      一次读一组 zone
+┌─────────────┐  intent   ┌──────────────────────┐   abstract socket   ┌──────────────────────────┐
+│ MainActivity │──────────▶│ FanService           │◀───────────────────▶│ fanctld (root, Rust)      │
+│ CurveActivity│           │ · FGS / 通知 / 小组件 │   STATUS / MODE /   │ · 1s 轮询 thermal_zone*   │
+│ Settings     │◀──────────│ · 只做 supervisor     │   PWM / CURVE / ... │ · 曲线插值 + 步进 + 回读   │
+│ Widget       │ Telemetry │ · 订阅转速传感器       │                     │ · 直接 read/write sysfs   │
+└─────────────┘           └──────────────────────┘                     └──────────────────────────┘
 ```
 
-- **转速**：直接订阅 `xiaomi.sensor.fan_speed`（type `33171234`）。无 root、无 daemon、
-  不写 sysfs。传感器无事件时才回退读 `real_speed`。
-- **写入**：`RootShell` 只启动一次 `su`，命令用 `__FC_END_<n>__` 标记分隔，
-  `exec()` 带真实超时；每条写命令后面立刻 `cat` 回读，返回 -1 表示未生效。
-- **节点发现**：扫描 `/sys/devices/platform/**/*:xiaomi_fan`，按 `pwm_duty` 是否存在选择，
-  不再匹配机型名。
-- **温度**：一次枚举 `thermal_zone*/type`，归入 CPU / SoC / GPU / 电池 / 充电 IC / PMIC /
-  风扇 / 机身八个槽位；读失败保留上次有效值，超过 10s 无效则自动回退 `SAFE_PWM = 80`
-  （偏热方向安全，绝不因 0°C 停转）。
-- **曲线**：强制温度严格递增、PWM 不随温度下降，最多 12 点；纯 Java，
-  `CurveTest` / `PwmPlannerTest` 在 CI 跑 JVM 单测。
-- **UI**：单页仪表盘（RPM 圆弧 + 温度 + PWM + 模式段控件 + 预设），
-  曲线编辑页，设置页。UI 只读 `Telemetry` 快照，不直接碰 root。
+- **轮询在原生进程**：`fanctld`（Rust，约 358 KB）由 `su -c "exec ..."` 启动一次，
+  之后每秒自己 `open/read` 温度节点、计算曲线、`write` `pwm_duty` 并回读；
+  Java 不再为每次采样 fork `su`，也不再有常驻 shell 管道。
+- **温度**：`fanctld` 启动时枚举 `/sys/class/thermal/thermal_zone*/type`，归入
+  CPU / SoC / GPU / 电池 / 充电 IC / PMIC / 风扇 / 机身八个槽位；读失败保留上次有效值，
+  超过 10s 无效则回退 `SAFE_PWM = 80`（偏热方向安全，绝不因 0°C 停转）。
+- **转速**：Java 直接订阅 `xiaomi.sensor.fan_speed`（type `33171234`），无需 root；
+  daemon 不参与转速显示。
+- **IPC**：抽象 Unix socket（`fanctl_v2_<uid>`），行协议
+  `STATUS / MODE / PWM / SLOT / INTERVAL / CURVE / SUSPEND / RESUME / BOOST / STOP`。
+- **曲线**：Rust 与 Java 双重校验：温度严格递增、PWM 不随温度下降、2–12 点；
+  Rust 侧 4 个单测，Java 侧保留曲线插值单测。
+- **安全**：daemon 30s 收不到任何客户端命令会自动退出并交还系统控制；`STOP` 同样
+  先 `cooling_fan_enable=1` 再退出；进程异常时系统控制不会永久关闭。
+- **UI**：单页仪表盘（RPM 圆弧 + 温度 + PWM + 模式段控件 + 预设）、曲线编辑页、设置页。
+  UI 只读 `Telemetry` 快照，不直接碰 root。
 - **没有**：无障碍保活、`fix_speed`、`real_speed` 伪造写入、更新检查、启动页/用户协议。
 
 ## 构建
 
-GitHub Actions：`.github/workflows/android.yml`，push 到 `main` 自动跑单测 + `assembleDebug`，
-产物 `fan-control-debug`。
+GitHub Actions：`.github/workflows/android.yml`，push 到 `main` 会依次：
+1. `cargo test`（host）+ 交叉编译 `aarch64-linux-android` 的 `fanctld`
+2. 把二进制放进 `app/src/main/assets/fanctld`
+3. `./gradlew :app:testDebugUnitTest :app:assembleDebug`
 
-本地构建需要 JDK 17 + Android SDK（compileSdk 36）：
+本地构建需要 JDK 17、Android SDK（compileSdk 36）、NDK 与 Rust：
 
 ```bash
+cd native
+cargo test
+cargo build --release --target aarch64-linux-android   # 需要 NDK linker
+cp target/aarch64-linux-android/release/fanctld ../app/src/main/assets/
+cd ..
 ./gradlew :app:testDebugUnitTest :app:assembleDebug
 ```
 
@@ -83,11 +87,15 @@ adb uninstall com.gongmi.fancontrol && adb install app-debug.apk  # 换签名时
   （PWM 51），证明转速来自传感器而不是伪造节点。
 - `dumpsys sensorservice`：`SpeedSensor | uid 10351 | has sensor access: true`，
   采样 200 ms。
-- PWM 51 写入后回读 51，通知标题为 `12802 rpm · 51% · 89°C`。
+- 独立运行 `fanctld`（不经 Java）实测：
+  `STATUS → OK pwm=51 temp=94 tv=1 slot=0 mode=manual target=51 note=ok`，
+  `PWM 40` 后回读 40，`BOOST on` → 100，`SUSPEND` → 0，`RESUME` → 40，
+  `STOP` 后进程退出且 `cooling_fan_enable` 恢复 1。
 - 前台服务 `isForeground=true`，type `0x40000000`（specialUse）。
 
 ## 待做
 
+- [ ] Java 端接新 daemon 后的整机 APK 验收（当前 daemon 已独立验过，APK 待 CI）
 - [ ] 小组件真机布局验收（当前只有 2×2 文本 + 点击打开）
 - [ ] 曲线编辑器手势验收（拖动/双击新增/长按删除）
 - [ ] 息屏停转与充电狂暴的状态恢复测试

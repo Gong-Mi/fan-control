@@ -205,7 +205,7 @@ public class MainActivity extends AppCompatActivity implements Telemetry.Listene
         }
 
         String status = "Root: " + (s.rootOk ? "OK" : "不可用") + "\n"
-                + "转速源: " + (s.speedFresh ? "传感器" : "sysfs 回退") + "\n"
+                + "转速源: " + (s.speedFresh ? "传感器" : "无数据") + "\n"
                 + "PWM: " + s.pwm + "%   目标: " + (s.targetPwm > 0 ? s.targetPwm + "%" : "--") + "\n"
                 + "间隔: " + Config.intervalMs() + "ms\n"
                 + "状态: " + s.note;
