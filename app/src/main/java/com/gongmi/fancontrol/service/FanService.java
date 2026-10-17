@@ -84,6 +84,8 @@ public class FanService extends Service {
     private long lastNotifyMs;
     private long lastWidgetMs;
     private long lastChargeCheckMs;
+    private long lastRpmLogMs;
+    private int lastLoggedRpm = -1;
     private String note = "";
 
     private final Runnable tick = new Runnable() {
@@ -296,6 +298,11 @@ public class FanService extends Service {
         if (!fresh) {
             int raw = hal.readSpeedNode();
             rpm = raw > 10 ? raw : 0;
+        }
+        if (now - lastRpmLogMs > 5000 && Math.abs(rpm - lastLoggedRpm) >= 100) {
+            lastRpmLogMs = now;
+            lastLoggedRpm = rpm;
+            Logs.i("Control", "转速 " + rpm + " rpm（" + (fresh ? "传感器" : "sysfs 回退") + "）");
         }
 
         if (now - lastChargeCheckMs > 5000) {

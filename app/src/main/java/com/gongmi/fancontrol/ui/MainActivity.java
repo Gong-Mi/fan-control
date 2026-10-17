@@ -36,6 +36,7 @@ public class MainActivity extends AppCompatActivity implements Telemetry.Listene
 
     private final Handler handler = new Handler(Looper.getMainLooper());
     private boolean suppressMode;
+    private boolean uiReady;
     private boolean sliderTouching;
     private int renderedMode = -1;
 
@@ -73,11 +74,12 @@ public class MainActivity extends AppCompatActivity implements Telemetry.Listene
         curvePreview.setCurve(Config.curve());
         askNotificationPermission();
         update(Telemetry.get());
+        uiReady = true;
     }
 
     private void setupModeGroup() {
         modeGroup.addOnButtonCheckedListener((group, checkedId, isChecked) -> {
-            if (!isChecked || suppressMode) return;
+            if (!isChecked || suppressMode || !uiReady) return;
             int mode;
             if (checkedId == R.id.btn_manual) mode = Config.MODE_MANUAL;
             else if (checkedId == R.id.btn_system) mode = Config.MODE_SYSTEM;
