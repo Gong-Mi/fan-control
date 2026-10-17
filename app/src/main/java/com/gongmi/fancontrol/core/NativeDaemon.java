@@ -62,6 +62,7 @@ public final class NativeDaemon {
 
     public synchronized boolean ensureStarted() {
         if (isConnected()) return true;
+        if (process != null && process.isAlive()) return false;
         if (connect()) return true;
 
         long now = System.currentTimeMillis();
@@ -148,8 +149,8 @@ public final class NativeDaemon {
                 + " --slot " + Config.tempSlot();
         try {
             ProcessBuilder pb = new ProcessBuilder("su", "-c", cmd);
-            pb.redirectOutput(ProcessBuilder.Redirect.DISCARD);
-            pb.redirectError(ProcessBuilder.Redirect.DISCARD);
+            pb.redirectErrorStream(true);
+            pb.redirectOutput(new java.io.File("/dev/null"));
             process = pb.start();
             Logs.i("Daemon", "启动 fanctld: " + cmd);
             return true;
