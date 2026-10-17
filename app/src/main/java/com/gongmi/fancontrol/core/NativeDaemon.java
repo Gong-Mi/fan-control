@@ -3,7 +3,6 @@ package com.gongmi.fancontrol.core;
 import android.content.Context;
 import android.net.LocalSocket;
 import android.net.LocalSocketAddress;
-import android.os.Process;
 
 import com.gongmi.fancontrol.util.Logs;
 
@@ -58,7 +57,7 @@ public final class NativeDaemon {
 
     public NativeDaemon(Context context) {
         this.context = context.getApplicationContext();
-        this.socketName = "fanctl_v2_" + Process.myUid();
+        this.socketName = "fanctl_v2_" + android.os.Process.myUid();
     }
 
     public synchronized boolean ensureStarted() {
