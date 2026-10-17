@@ -10,11 +10,26 @@ android {
         applicationId = "com.gongmi.fancontrol"
         minSdk = 35
         targetSdk = 36
-        versionCode = 2
-        versionName = "0.2.0"
+        versionCode = 3
+        versionName = "0.2.1"
+    }
+
+    // 固定 debug 签名：CI 每次构建都用同一把 key，APK 可以 install -r 覆盖升级，
+    // 应用 UID 不变，Magisk 的 su 授权（按 uid 持久化）也就不会被重置。
+    signingConfigs {
+        create("stableDebug") {
+            storeFile = rootProject.file("keystore/debug.p12")
+            storePassword = "android"
+            keyAlias = "androiddebugkey"
+            keyPassword = "android"
+            storeType = "PKCS12"
+        }
     }
 
     buildTypes {
+        debug {
+            signingConfig = signingConfigs.getByName("stableDebug")
+        }
         release {
             isMinifyEnabled = false
             proguardFiles(

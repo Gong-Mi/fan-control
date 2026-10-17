@@ -3,6 +3,7 @@ package com.gongmi.fancontrol.core;
 import android.content.Context;
 import android.net.LocalSocket;
 import android.net.LocalSocketAddress;
+import android.os.SystemClock;
 
 import com.gongmi.fancontrol.util.Logs;
 
@@ -49,11 +50,18 @@ public final class NativeDaemon {
     private final Context context;
     private final String socketName;
 
+    /** su 启动后等待 socket 的上限；超时说明授权或 magiskd 异常，进入冷却。 */
+    private static final long SPAWN_TIMEOUT_MS = 60_000;
+    /** 失败后的自动重试冷却，避免反复拉起 su 造成重复授权弹窗。 */
+    private static final long RETRY_COOLDOWN_MS = 60_000;
+
     private LocalSocket socket;
     private BufferedReader reader;
     private BufferedWriter writer;
     private Process process;
     private long lastAttemptMs;
+    private long spawnStartedAt;
+    private long cooldownUntil;
 
     public NativeDaemon(Context context) {
         this.context = context.getApplicationContext();
@@ -62,15 +70,33 @@ public final class NativeDaemon {
 
     public synchronized boolean ensureStarted() {
         if (isConnected()) return true;
-        if (process != null && process.isAlive()) return false;
+        // 守护进程常驻：先直接连 socket，能连上就不需要再拉 su。
         if (connect()) return true;
 
-        long now = System.currentTimeMillis();
+        long now = SystemClock.elapsedRealtime();
+        if (now < cooldownUntil) return false;
+
+        if (process != null) {
+            if (process.isAlive()) {
+                // 已经在等待授权/启动，绝不再拉第二个 su。
+                if (now - spawnStartedAt < SPAWN_TIMEOUT_MS) return false;
+                Logs.e("Daemon", "su 启动超时 " + SPAWN_TIMEOUT_MS + "ms，终止并冷却");
+                process.destroy();
+                process = null;
+                cooldownUntil = now + RETRY_COOLDOWN_MS;
+                return false;
+            }
+            process = null;
+        }
+
         if (now - lastAttemptMs < 3000) return false;
         lastAttemptMs = now;
 
         if (!installBinary()) return false;
-        if (!spawn()) return false;
+        if (!spawn()) {
+            cooldownUntil = now + RETRY_COOLDOWN_MS;
+            return false;
+        }
 
         for (int i = 0; i < 40; i++) {
             try {
@@ -81,7 +107,25 @@ public final class NativeDaemon {
             }
             if (connect()) return true;
         }
+        // 4s 内没连上：进程可能还在等用户点授权。保持进程不动，
+        // 由下一次调用的超时逻辑统一处理，避免重复 su 弹窗。
+        if (process != null && !process.isAlive()) {
+            process = null;
+            cooldownUntil = SystemClock.elapsedRealtime() + RETRY_COOLDOWN_MS;
+        }
         return false;
+    }
+
+    /** 用户手动点“重试 Root”时清除冷却；自动轮询不会调用。 */
+    public synchronized void resetBackoff() {
+        cooldownUntil = 0;
+        lastAttemptMs = 0;
+    }
+
+    /** su 已拉起但还在等授权/连 socket，用于 UI 区分“等待授权”和“失败”。 */
+    public synchronized boolean isStarting() {
+        return process != null && process.isAlive()
+                && SystemClock.elapsedRealtime() - spawnStartedAt < SPAWN_TIMEOUT_MS;
     }
 
     public synchronized String command(String cmd) {
@@ -126,22 +170,31 @@ public final class NativeDaemon {
 
     private boolean installBinary() {
         File out = new File(context.getFilesDir(), "fanctld");
+        // 先写临时文件再原子替换：直接截断正在运行的二进制会让旧进程 SIGBUS。
+        File tmp = new File(context.getFilesDir(), "fanctld.tmp");
         try (InputStream in = context.getAssets().open("fanctld");
-             FileOutputStream fos = new FileOutputStream(out)) {
+             FileOutputStream fos = new FileOutputStream(tmp)) {
             byte[] buffer = new byte[8192];
             int n;
             while ((n = in.read(buffer)) != -1) fos.write(buffer, 0, n);
             fos.flush();
-            out.setExecutable(true, false);
+            tmp.setExecutable(true, false);
+            if (!tmp.renameTo(out)) {
+                Logs.e("Daemon", "替换 fanctld 失败");
+                return false;
+            }
             return true;
         } catch (IOException e) {
             Logs.e("Daemon", "释放 fanctld 失败: " + e.getMessage());
+            tmp.delete();
             return false;
         }
     }
 
     private boolean spawn() {
         File binary = new File(context.getFilesDir(), "fanctld");
+        File log = new File(context.getFilesDir(), "fanctld.log");
+        if (log.length() > 64 * 1024) log.delete();
         String cmd = "exec " + binary.getAbsolutePath()
                 + " --name " + socketName
                 + " --interval " + Config.intervalMs()
@@ -150,8 +203,10 @@ public final class NativeDaemon {
         try {
             ProcessBuilder pb = new ProcessBuilder("su", "-c", cmd);
             pb.redirectErrorStream(true);
-            pb.redirectOutput(new java.io.File("/dev/null"));
+            // 不再丢到 /dev/null：su 的 "Cannot connect to daemon" 是排障的唯一线索。
+            pb.redirectOutput(ProcessBuilder.Redirect.appendTo(log));
             process = pb.start();
+            spawnStartedAt = SystemClock.elapsedRealtime();
             Logs.i("Daemon", "启动 fanctld: " + cmd);
             return true;
         } catch (IOException e) {

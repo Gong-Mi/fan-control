@@ -20,7 +20,7 @@ use std::time::{Duration, Instant};
 const SAFE_PWM: i32 = 80;
 const MAX_STEP: i32 = 8;
 const TEMP_STALE_MS: u128 = 10_000;
-const IDLE_EXIT_MS: u128 = 30_000;
+const IDLE_RELEASE_MS: u128 = 30_000;
 const SLOT_COUNT: usize = 8;
 
 #[derive(Clone, Copy, PartialEq)]
@@ -357,22 +357,27 @@ fn tick(st: &mut State) {
 fn poll_loop(state: Arc<Mutex<State>>) {
     loop {
         let interval;
+        let mut release = false;
         {
             let mut st = state.lock().unwrap();
             if !st.running {
                 break;
             }
-            if st.last_client.elapsed().as_millis() > IDLE_EXIT_MS {
-                st.running = false;
-                let mode = st.mode;
-                drop(st);
-                if mode != Mode::System {
-                    set_system_control(true);
-                }
-                std::process::exit(0);
+            // 空闲后不再退出进程。退出会迫使应用下次启动再拉一次 su，
+            // 也就是再走一遍授权路径；这里只把风扇交还系统并继续监听，
+            // 客户端重连后 MODE 会重新接管。
+            if st.last_client.elapsed().as_millis() > IDLE_RELEASE_MS && st.mode != Mode::System {
+                st.mode = Mode::System;
+                st.target = -1;
+                st.last_applied = -1;
+                st.note = "idle_system".into();
+                release = true;
             }
             interval = st.interval_ms;
             tick(&mut st);
+        }
+        if release {
+            set_system_control(true);
         }
         thread::sleep(Duration::from_millis(interval.max(200)));
     }

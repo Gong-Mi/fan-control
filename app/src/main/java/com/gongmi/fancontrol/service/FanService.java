@@ -43,6 +43,7 @@ public class FanService extends Service {
     public static final String ACTION_SET_PWM = "com.gongmi.fancontrol.action.SET_PWM";
     public static final String ACTION_SET_PRESET = "com.gongmi.fancontrol.action.SET_PRESET";
     public static final String ACTION_RELOAD = "com.gongmi.fancontrol.action.RELOAD";
+    public static final String ACTION_RETRY_ROOT = "com.gongmi.fancontrol.action.RETRY_ROOT";
     public static final String EXTRA_MODE = "mode";
     public static final String EXTRA_PWM = "pwm";
 
@@ -166,6 +167,9 @@ public class FanService extends Service {
                 sendConfig();
                 note = "配置已重载";
                 break;
+            case ACTION_RETRY_ROOT:
+                retryRoot();
+                break;
             default:
                 break;
         }
@@ -230,6 +234,19 @@ public class FanService extends Service {
         }
     }
 
+    /** 只由用户显式触发；清掉冷却后再拉一次 su。 */
+    private void retryRoot() {
+        if (daemon == null) return;
+        daemon.resetBackoff();
+        if (daemon.ensureStarted()) {
+            rootOk = true;
+            sendConfig();
+            note = "Root 已授权";
+        } else {
+            note = daemon.isStarting() ? "等待 Root 授权" : "Root 未授权";
+        }
+    }
+
     private void setMode(int newMode) {
         mode = newMode;
         Config.setMode(newMode);
@@ -264,6 +281,9 @@ public class FanService extends Service {
             if (daemon != null && daemon.ensureStarted()) {
                 rootOk = true;
                 sendConfig();
+            } else {
+                note = daemon != null && daemon.isStarting()
+                        ? "等待 Root 授权" : "Root 未授权（点状态重试）";
             }
         }
         NativeDaemon.Status status = rootOk && daemon != null ? daemon.status() : null;

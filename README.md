@@ -2,7 +2,7 @@
 
 REDMI K90 Max / Ultra 内置风扇的第三方控制应用，完全重写版。
 
-当前版本：0.2.0（控制循环已移入 Rust root 守护进程 fanctld）
+当前版本：0.2.1（固定 debug 签名；控制循环在 Rust root 守护进程 fanctld）
 
 ## 为什么重写
 
@@ -44,10 +44,15 @@ REDMI K90 Max / Ultra 内置风扇的第三方控制应用，完全重写版。
   daemon 不参与转速显示。
 - **IPC**：抽象 Unix socket（`fanctl_v2_<uid>`），行协议
   `STATUS / MODE / PWM / SLOT / INTERVAL / CURVE / SUSPEND / RESUME / BOOST / STOP`。
+- **授权只发生一次**：CI 用仓库内固定的 `keystore/debug.p12` 签名，APK 可
+  `adb install -r` 覆盖升级，应用 UID 不变；Magisk 的 su 授权按 uid 持久化，
+  所以升级不会重新弹授权。`fanctld` 空闲 30s 只把控制交还系统、保持监听，
+  下次打开应用直接连 socket，不再拉 su；su 启动 60s 超时 + 失败冷却 60s，
+  避免反复弹窗；状态栏点按可手动重试。
 - **曲线**：Rust 与 Java 双重校验：温度严格递增、PWM 不随温度下降、2–12 点；
   Rust 侧 4 个单测，Java 侧保留曲线插值单测。
-- **安全**：daemon 30s 收不到任何客户端命令会自动退出并交还系统控制；`STOP` 同样
-  先 `cooling_fan_enable=1` 再退出；进程异常时系统控制不会永久关闭。
+- **安全**：daemon 30s 收不到任何客户端命令会交还系统控制（`cooling_fan_enable=1`）
+  并保持监听，不再自杀；`STOP` 同样先恢复系统控制再退出；进程异常时系统控制不会永久关闭。
 - **UI**：单页仪表盘（RPM 圆弧 + 温度 + PWM + 模式段控件 + 预设）、曲线编辑页、设置页。
   UI 只读 `Telemetry` 快照，不直接碰 root。
 - **没有**：无障碍保活、`fix_speed`、`real_speed` 伪造写入、更新检查、启动页/用户协议。
@@ -72,14 +77,16 @@ cd ..
 
 ## 安装
 
-debug APK 每次 CI 用新 debug keystore 签名，覆盖安装前需要先卸载旧版本：
+debug APK 用仓库内固定的 `keystore/debug.p12` 签名（口令 `android`，alias
+`androiddebugkey`）。同一个 key 的后续构建可以直接覆盖安装，UID 不变，Magisk 授权保留：
 
 ```bash
-adb install -r app-debug.apk   # 签名一致时
-adb uninstall com.gongmi.fancontrol && adb install app-debug.apk  # 换签名时
+adb install -r app-debug.apk
 ```
 
-首次启动授予通知权限；控制服务需要 Root（Magisk 提示允许）。
+从别的 key 构建的包（例如 0.2.0）升级时仍需最后一次卸载；之后都用 `-r`。
+
+首次启动授予通知权限；控制服务需要 Root（Magisk 提示允许一次，选“永久允许”）。
 
 ## 已验证（K90 Max / prague）
 
@@ -99,6 +106,6 @@ adb uninstall com.gongmi.fancontrol && adb install app-debug.apk  # 换签名时
 - [ ] 小组件真机布局验收（当前只有 2×2 文本 + 点击打开）
 - [ ] 曲线编辑器手势验收（拖动/双击新增/长按删除）
 - [ ] 息屏停转与充电狂暴的状态恢复测试
+- [ ] 空闲交还控制（`idle_system`）后重新接管测试
 - [ ] 应用级配置（可选，需要 UsageStats）
 - [ ] 悬浮窗（旧版功能，暂未移植）
-- [ ] 固定 debug keystore，支持覆盖升级

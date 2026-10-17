@@ -54,6 +54,7 @@ public class MainActivity extends AppCompatActivity implements Telemetry.Listene
         tvCurveTarget = findViewById(R.id.tv_curve_target);
         tvManualValue = findViewById(R.id.tv_manual_value);
         tvStatus = findViewById(R.id.tv_status);
+        tvStatus.setOnClickListener(v -> retryRoot());
         cardManual = findViewById(R.id.card_manual);
         sliderPwm = findViewById(R.id.slider_pwm);
         curvePreview = findViewById(R.id.curve_preview);
@@ -153,6 +154,19 @@ public class MainActivity extends AppCompatActivity implements Telemetry.Listene
                 .show();
     }
 
+    private void retryRoot() {
+        if (!FanService.isRunning()) {
+            Toast.makeText(this, "先启动风扇服务", Toast.LENGTH_SHORT).show();
+            return;
+        }
+        if (Telemetry.get().rootOk) {
+            Toast.makeText(this, "Root 已授权", Toast.LENGTH_SHORT).show();
+            return;
+        }
+        startService(new Intent(this, FanService.class).setAction(FanService.ACTION_RETRY_ROOT));
+        Toast.makeText(this, "正在重试 Root 授权", Toast.LENGTH_SHORT).show();
+    }
+
     private void askNotificationPermission() {
         if (checkSelfPermission(Manifest.permission.POST_NOTIFICATIONS)
                 != PackageManager.PERMISSION_GRANTED) {
@@ -204,7 +218,7 @@ public class MainActivity extends AppCompatActivity implements Telemetry.Listene
             tvManualValue.setText(manual + "%");
         }
 
-        String status = "Root: " + (s.rootOk ? "OK" : "不可用") + "\n"
+        String status = "Root: " + (s.rootOk ? "OK" : "不可用（点此重试）") + "\n"
                 + "转速源: " + (s.speedFresh ? "传感器" : "无数据") + "\n"
                 + "PWM: " + s.pwm + "%   目标: " + (s.targetPwm > 0 ? s.targetPwm + "%" : "--") + "\n"
                 + "间隔: " + Config.intervalMs() + "ms\n"
