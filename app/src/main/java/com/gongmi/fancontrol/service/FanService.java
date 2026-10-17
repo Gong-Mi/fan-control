@@ -223,7 +223,7 @@ public class FanService extends Service {
         lastInterval = Config.intervalMs();
         daemon.command("INTERVAL " + lastInterval);
         mode = Config.mode();
-        String r = daemon.command("MODE " + modeName(mode));
+        String r = daemon.command("MODE " + daemonModeName(mode));
         if (r == null || !r.startsWith("OK")) {
             note = "配置下发失败";
             Logs.w("Service", "MODE 下发失败: " + r);
@@ -234,7 +234,7 @@ public class FanService extends Service {
         mode = newMode;
         Config.setMode(newMode);
         if (daemon != null) {
-            daemon.command("MODE " + modeName(newMode));
+            daemon.command("MODE " + daemonModeName(newMode));
         }
         restartTick();
     }
@@ -410,6 +410,15 @@ public class FanService extends Service {
             case Config.MODE_MANUAL: return "手动";
             case Config.MODE_SYSTEM: return "系统";
             default: return "自动";
+        }
+    }
+
+    /** Wire names understood by fanctld; never localized. */
+    private static String daemonModeName(int m) {
+        switch (m) {
+            case Config.MODE_MANUAL: return "manual";
+            case Config.MODE_SYSTEM: return "system";
+            default: return "auto";
         }
     }
 
