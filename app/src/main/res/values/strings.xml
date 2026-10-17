@@ -1,0 +1,31 @@
+<?xml version="1.0" encoding="utf-8"?>
+<resources>
+    <string name="app_name">风扇控制</string>
+    <string name="mode_auto">自动</string>
+    <string name="mode_manual">手动</string>
+    <string name="mode_system">系统</string>
+    <string name="preset_silent">静谧</string>
+    <string name="preset_fast">高速</string>
+    <string name="preset_max">狂暴</string>
+    <string name="preset_off">关闭</string>
+    <string name="settings">设置</string>
+    <string name="edit_curve">编辑曲线</string>
+    <string name="start_service">启动控制</string>
+    <string name="stop_service">停止控制</string>
+    <string name="service_running">控制中</string>
+    <string name="service_stopped">未运行</string>
+    <string name="temp_source">温度来源</string>
+    <string name="manual_pwm">手动 PWM</string>
+    <string name="smart_curve">智能曲线</string>
+    <string name="status">运行状态</string>
+    <string name="save">保存</string>
+    <string name="reset">恢复默认</string>
+    <string name="about">关于</string>
+    <string name="boot_start">开机自启</string>
+    <string name="screen_off_stop">息屏停转</string>
+    <string name="charge_boost">充电自动狂暴</string>
+    <string name="notify_enable">常驻通知</string>
+    <string name="interval">刷新间隔</string>
+    <string name="export_logs">导出日志</string>
+    <string name="permission_hint">需要 Root 权限才能写入风扇节点</string>
+</resources>
