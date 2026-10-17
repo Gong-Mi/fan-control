@@ -360,6 +360,9 @@ public class FanService extends Service {
         Config.setControlRunning(false);
         if (handler != null) handler.removeCallbacks(tick);
         if (speed != null) speed.stop();
+        if (hal != null && mode != Config.MODE_SYSTEM) {
+            hal.release();
+        }
         if (shell != null) shell.close();
         if (wakeLock != null && wakeLock.isHeld()) wakeLock.release();
         lastApplied = -1;

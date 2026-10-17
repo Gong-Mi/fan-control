@@ -22,6 +22,9 @@ public final class Logs {
 
     private static void add(String level, String tag, String msg) {
         String line = TIME.format(new Date()) + " " + level + "/" + tag + ": " + msg;
+        android.util.Log.println("I".equals(level) ? android.util.Log.INFO
+                : ("W".equals(level) ? android.util.Log.WARN : android.util.Log.ERROR),
+                "FanControl", line);
         synchronized (LINES) {
             if (LINES.size() >= MAX) LINES.removeFirst();
             LINES.addLast(line);
