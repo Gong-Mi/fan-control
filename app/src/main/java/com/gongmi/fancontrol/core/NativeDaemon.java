@@ -319,7 +319,10 @@ public final class NativeDaemon {
                 + " --name " + socketName
                 + " --interval " + Config.intervalMs()
                 + " --mode " + modeName(Config.mode())
-                + " --slot " + Config.tempSlot();
+                + " --slot " + Config.tempSlot()
+                // daemon 以 root 运行，getuid() 是 0；必须显式告诉它哪个 uid 被授权，
+                // 否则鉴权会把真正的客户端（本应用）挡在 socket 外面。
+                + " --app-uid " + android.os.Process.myUid();
         try {
             ProcessBuilder pb = new ProcessBuilder("su", "-c", cmd);
             pb.redirectErrorStream(true);

@@ -45,7 +45,6 @@ extern "C" {
         value: *mut core::ffi::c_void,
         len: *mut u32,
     ) -> i32;
-    fn getuid() -> u32;
 }
 
 /// Peer uid of a connected unix socket. None when the syscall fails.
@@ -74,11 +73,10 @@ fn peer_uid(stream: &UnixStream) -> Option<u32> {
 /// Only the owning app, root and shell may drive the fan. Anything else on
 /// the device can open an abstract socket name; without this check any app
 /// could STOP the daemon or force PWM to 100.
-fn peer_uid_allowed(stream: &UnixStream) -> bool {
-    match peer_uid(stream) {
-        Some(uid) => uid == unsafe { getuid() } || uid == 0 || uid == 2000,
-        None => false,
-    }
+/// `app_uid` comes from --app-uid: the daemon itself runs as root, so
+/// comparing against getuid() would lock the real client out.
+fn uid_allowed(uid: u32, app_uid: u32) -> bool {
+    uid == app_uid || uid == 0 || uid == 2000
 }
 
 /// Wire protocol version. The client checks VERSION after connect and
@@ -831,6 +829,7 @@ fn main() {
     let mut interval: u64 = 1000;
     let mut mode = Mode::Auto;
     let mut slot: usize = 0;
+    let mut app_uid: u32 = 0;
     let mut fan_path: Option<PathBuf> = None;
     let args: Vec<String> = std::env::args().collect();
     let mut i = 1;
@@ -855,6 +854,12 @@ fn main() {
             // 测试/调试：跳过 :xiaomi_fan 发现直接用给定 pwm 节点。
             "--fan-path" if i + 1 < args.len() => {
                 fan_path = Some(PathBuf::from(args[i + 1].clone()));
+                i += 2;
+            }
+            // 唯一被授权控制风扇的应用 uid（Java 侧传 Process.myUid()）。
+            // 不传时退回 0：只允许 root/shell，适合纯调试场景。
+            "--app-uid" if i + 1 < args.len() => {
+                app_uid = args[i + 1].parse().unwrap_or(0);
                 i += 2;
             }
             _ => i += 1,
@@ -950,12 +955,15 @@ fn main() {
     for stream in listener.incoming() {
         match stream {
             Ok(s) => {
-                if !peer_uid_allowed(&s) {
-                    eprintln!("client uid {:?} rejected", peer_uid(&s));
-                    continue;
+                match peer_uid(&s) {
+                    Some(uid) if uid_allowed(uid, app_uid) => {
+                        let client_state = state.clone();
+                        thread::spawn(move || handle_client(s, client_state));
+                    }
+                    other => {
+                        eprintln!("client uid {:?} rejected", other);
+                    }
                 }
-                let client_state = state.clone();
-                thread::spawn(move || handle_client(s, client_state));
             }
             Err(_) => break,
         }
@@ -1096,8 +1104,12 @@ mod tests {
     fn peer_cred_of_socketpair_is_own_uid() {
         let (a, _b) = UnixStream::pair().unwrap();
         let uid = peer_uid(&a).expect("SO_PEERCRED on socketpair");
-        assert_eq!(uid, unsafe { getuid() });
-        assert!(peer_uid_allowed(&a));
+        // socketpair 两端同进程同 uid；uid_allowed 的判定矩阵：
+        assert!(uid_allowed(uid, uid)); // 本应用
+        assert!(uid_allowed(0, uid)); // root
+        assert!(uid_allowed(2000, uid)); // shell
+        assert!(!uid_allowed(uid + 1, uid)); // 其它 app
+        assert!(!uid_allowed(1000, uid));
     }
 
     #[test]

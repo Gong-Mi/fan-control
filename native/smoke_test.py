@@ -76,7 +76,7 @@ def main():
 
     proc = subprocess.Popen(
         [BIN, "--name", SOCK_NAME, "--mode", "system", "--interval", "500",
-         "--fan-path", pwm],
+         "--fan-path", pwm, "--app-uid", str(os.getuid())],
         stdout=subprocess.PIPE,
         stderr=subprocess.STDOUT,
         text=True,
