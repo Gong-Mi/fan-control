@@ -2,7 +2,7 @@
 
 REDMI K90 Max / Ultra 内置风扇的第三方控制应用，完全重写版。
 
-当前版本：0.3.0（固定 debug 签名；控制循环在 Rust root 守护进程 fanctld）
+当前版本：0.3.1（固定 debug 签名；控制循环在 Rust root 守护进程 fanctld）
 
 ## 为什么重写
 
