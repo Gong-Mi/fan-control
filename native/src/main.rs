@@ -14,6 +14,7 @@ use std::fs;
 use std::io::{BufRead, BufReader, Write};
 #[cfg(target_os = "android")]
 use std::os::android::net::SocketAddrExt;
+use std::os::fd::AsRawFd;
 #[cfg(target_os = "linux")]
 use std::os::linux::net::SocketAddrExt;
 use std::os::unix::net::{SocketAddr, UnixListener, UnixStream};
@@ -22,6 +23,63 @@ use std::process::Command;
 use std::sync::{Arc, Mutex};
 use std::thread;
 use std::time::{Duration, Instant};
+
+/// Linux SO_PEERCRED via raw syscalls — std has no credential API and the
+/// daemon stays dependency-free. On Android every local app can reach the
+/// abstract socket, so the uid check is the only auth boundary.
+const SOL_SOCKET: i32 = 1;
+const SO_PEERCRED: i32 = 17;
+
+#[repr(C)]
+struct Ucred {
+    pid: i32,
+    uid: u32,
+    gid: u32,
+}
+
+extern "C" {
+    fn getsockopt(
+        fd: i32,
+        level: i32,
+        name: i32,
+        value: *mut core::ffi::c_void,
+        len: *mut u32,
+    ) -> i32;
+    fn getuid() -> u32;
+}
+
+/// Peer uid of a connected unix socket. None when the syscall fails.
+fn peer_uid(stream: &UnixStream) -> Option<u32> {
+    let mut cred = Ucred {
+        pid: 0,
+        uid: u32::MAX,
+        gid: 0,
+    };
+    let mut len = core::mem::size_of::<Ucred>() as u32;
+    let rc = unsafe {
+        getsockopt(
+            stream.as_raw_fd(),
+            SOL_SOCKET,
+            SO_PEERCRED,
+            &mut cred as *mut Ucred as *mut core::ffi::c_void,
+            &mut len,
+        )
+    };
+    if rc != 0 || len < core::mem::size_of::<Ucred>() as u32 {
+        return None;
+    }
+    Some(cred.uid)
+}
+
+/// Only the owning app, root and shell may drive the fan. Anything else on
+/// the device can open an abstract socket name; without this check any app
+/// could STOP the daemon or force PWM to 100.
+fn peer_uid_allowed(stream: &UnixStream) -> bool {
+    match peer_uid(stream) {
+        Some(uid) => uid == unsafe { getuid() } || uid == 0 || uid == 2000,
+        None => false,
+    }
+}
 
 /// Wire protocol version. The client checks VERSION after connect and
 /// respawns a stale daemon on mismatch.
@@ -73,6 +131,7 @@ enum Note {
     Suspended,
     IdleSystem,
     System,
+    Fallback,
     WriteFailed,
 }
 
@@ -86,6 +145,7 @@ impl Note {
             Note::Suspended => "suspended",
             Note::IdleSystem => "idle_system",
             Note::System => "system",
+            Note::Fallback => "fallback",
             Note::WriteFailed => "write_failed",
         }
     }
@@ -403,7 +463,13 @@ fn record_sample(st: &mut State, profile: &[i32; SLOT_COUNT]) {
 
 fn tick(st: &mut State, profile: &[i32; SLOT_COUNT]) {
     st.tick_no = st.tick_no.wrapping_add(1);
-    let milli = profile.get(st.slot).copied().unwrap_or(-1);
+    let slot_milli = profile.get(st.slot).copied().unwrap_or(-1);
+    // 控制输入优先选中槽；选中槽失效时回退到全槽最大值，只有整个
+    // 热感 picture 都丢了才走 SAFE——避免"CPU 区读失败但电池 70°C
+    // 时按 SAFE_PWM=80 裸跑"的盲区。
+    let fallback = profile.iter().copied().filter(|v| *v >= 0).max().unwrap_or(-1);
+    let milli = if slot_milli >= 0 { slot_milli } else { fallback };
+    let using_fallback = slot_milli < 0 && milli >= 0;
     if milli >= 0 {
         st.temp_milli = milli;
         st.temp = (milli / 1000) as i32;
@@ -435,6 +501,8 @@ fn tick(st: &mut State, profile: &[i32; SLOT_COUNT]) {
         Note::Suspended
     } else if st.boost {
         Note::Boost
+    } else if using_fallback {
+        Note::Fallback
     } else if safe_due {
         Note::Safe
     } else {
@@ -763,6 +831,7 @@ fn main() {
     let mut interval: u64 = 1000;
     let mut mode = Mode::Auto;
     let mut slot: usize = 0;
+    let mut fan_path: Option<PathBuf> = None;
     let args: Vec<String> = std::env::args().collect();
     let mut i = 1;
     while i < args.len() {
@@ -783,6 +852,11 @@ fn main() {
                 slot = args[i + 1].parse().unwrap_or(0).min(SLOT_COUNT - 1);
                 i += 2;
             }
+            // 测试/调试：跳过 :xiaomi_fan 发现直接用给定 pwm 节点。
+            "--fan-path" if i + 1 < args.len() => {
+                fan_path = Some(PathBuf::from(args[i + 1].clone()));
+                i += 2;
+            }
             _ => i += 1,
         }
     }
@@ -791,7 +865,11 @@ fn main() {
         std::process::exit(2);
     }
 
-    let fan = match find_fan() {
+    let fan = match fan_path {
+        Some(p) => Some(Fan { pwm: p }),
+        None => find_fan(),
+    };
+    let fan = match fan {
         Some(f) => f,
         None => {
             eprintln!("no fan node matching :xiaomi_fan under /sys/devices/platform");
@@ -872,6 +950,10 @@ fn main() {
     for stream in listener.incoming() {
         match stream {
             Ok(s) => {
+                if !peer_uid_allowed(&s) {
+                    eprintln!("client uid {:?} rejected", peer_uid(&s));
+                    continue;
+                }
                 let client_state = state.clone();
                 thread::spawn(move || handle_client(s, client_state));
             }
@@ -981,6 +1063,41 @@ mod tests {
         tick(&mut st, &good);
         assert_eq!(st.note, Note::Ok);
         assert_eq!(st.fail_streak, 0);
+    }
+
+    #[test]
+    fn fallback_uses_valid_slot_then_safe() {
+        let mut st = test_state();
+        // 选中槽（0，CPU）失效、电池槽有效：按电池温度控制，note=fallback，不进 SAFE。
+        let mut p = [-1i32; SLOT_COUNT];
+        p[3] = 50_000;
+        tick(&mut st, &p);
+        assert!(st.temp_valid);
+        assert_eq!(st.temp_milli, 50_000);
+        assert_eq!(st.note, Note::Fallback);
+        assert_eq!(st.fail_streak, 0);
+        // 全槽失效：回退消失；先把 last_temp_ok 做旧越过 10s stale 窗口，
+        // 连续失败后按 SAFE 流程走。
+        st.last_temp_ok = Some(Instant::now() - Duration::from_millis(TEMP_STALE_MS as u64 + 500));
+        let empty = [-1i32; SLOT_COUNT];
+        for _ in 0..3 {
+            tick(&mut st, &empty);
+        }
+        assert_eq!(st.note, Note::Safe);
+        // 选中槽恢复：立即回到正常控制。
+        let mut good = [-1i32; SLOT_COUNT];
+        good[0] = 45_500;
+        tick(&mut st, &good);
+        assert_eq!(st.note, Note::Ok);
+        assert_eq!(st.temp_milli, 45_500);
+    }
+
+    #[test]
+    fn peer_cred_of_socketpair_is_own_uid() {
+        let (a, _b) = UnixStream::pair().unwrap();
+        let uid = peer_uid(&a).expect("SO_PEERCRED on socketpair");
+        assert_eq!(uid, unsafe { getuid() });
+        assert!(peer_uid_allowed(&a));
     }
 
     #[test]

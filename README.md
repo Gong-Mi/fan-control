@@ -2,7 +2,7 @@
 
 REDMI K90 Max / Ultra 内置风扇的第三方控制应用，完全重写版。
 
-当前版本：0.2.1（固定 debug 签名；控制循环在 Rust root 守护进程 fanctld）
+当前版本：0.3.0（固定 debug 签名；控制循环在 Rust root 守护进程 fanctld）
 
 ## 为什么重写
 
@@ -38,8 +38,9 @@ REDMI K90 Max / Ultra 内置风扇的第三方控制应用，完全重写版。
   之后每秒自己 `open/read` 温度节点、计算曲线、`write` `pwm_duty` 并回读；
   Java 不再为每次采样 fork `su`，也不再有常驻 shell 管道。
 - **温度**：`fanctld` 启动时枚举 `/sys/class/thermal/thermal_zone*/type`，归入
-  CPU / SoC / GPU / 电池 / 充电 IC / PMIC / 风扇 / 机身八个槽位；读失败保留上次有效值，
-  超过 10s 无效则回退 `SAFE_PWM = 80`（偏热方向安全，绝不因 0°C 停转）。
+  CPU / SoC / GPU / 电池 / 充电 IC / PMIC / 风扇 / 机身八个槽位；控制输入优先选中槽，
+  选中槽读失败时回退到全槽最大温度（`note=fallback`），全部失效超过 10s 才回退
+  `SAFE_PWM = 80`（偏热方向安全，绝不因 0°C 停转）。
 - **转速**：Java 直接订阅 `xiaomi.sensor.fan_speed`（type `33171234`），无需 root；
   daemon 不参与转速显示。
 - **IPC**：抽象 Unix socket（`fanctl_v2_<uid>`），行协议
@@ -50,9 +51,18 @@ REDMI K90 Max / Ultra 内置风扇的第三方控制应用，完全重写版。
   下次打开应用直接连 socket，不再拉 su；su 启动 60s 超时 + 失败冷却 60s，
   避免反复弹窗；状态栏点按可手动重试。
 - **曲线**：Rust 与 Java 双重校验：温度严格递增、PWM 不随温度下降、2–12 点；
-  Rust 侧 4 个单测，Java 侧保留曲线插值单测。
-- **安全**：daemon 30s 收不到任何客户端命令会交还系统控制（`cooling_fan_enable=1`）
-  并保持监听，不再自杀；`STOP` 同样先恢复系统控制再退出；进程异常时系统控制不会永久关闭。
+  Rust 侧 13 个单测（含 fallback 与 socket 凭证），Java 侧保留曲线插值单测。
+- **安全**：daemon 侧 `getsockopt(SO_PEERCRED)` 校验对端 uid——只有本应用、
+  root、shell 能连 socket；本机其它 App 即使知道 abstract 名字也会被拒。
+  daemon 30s 收不到任何客户端命令会交还系统控制（`cooling_fan_enable=1`）
+  并保持监听，不再自杀；`STOP` 同样先恢复系统控制再退出。
+- **已知失败模式**：`fanctld` 被 SIGKILL/panic 时风扇停在最后 duty，且系统
+  热控保持关闭，直到 app 下一轮 STATUS 失败触发 respawn 自愈（秒级窗口）；
+  app 与 daemon 同时死亡时由系统热控兜底（daemon 进程退出后
+  `cooling_fan_enable` 状态由系统决定，见下条交还逻辑）。
+- **状态机**：优先级 `suspended > boost > fallback > safe > ok`；
+  daemon 自治 `idle_release`（30s 无客户端 → 回 system 模式并交还系统），
+  app 重连后按 `screenOff` / 充电状态 / 配置重新声明全部锁存意图。
 - **UI**：单页仪表盘（RPM 圆弧 + 温度 + PWM + 模式段控件 + 预设）、曲线编辑页、设置页。
   UI 只读 `Telemetry` 快照，不直接碰 root。
 - **没有**：无障碍保活、`fix_speed`、`real_speed` 伪造写入、更新检查、启动页/用户协议。
@@ -60,9 +70,15 @@ REDMI K90 Max / Ultra 内置风扇的第三方控制应用，完全重写版。
 ## 构建
 
 GitHub Actions：`.github/workflows/android.yml`，push 到 `main` 会依次：
-1. `cargo test`（host）+ 交叉编译 `aarch64-linux-android` 的 `fanctld`
-2. 把二进制放进 `app/src/main/assets/fanctld`
-3. `./gradlew :app:testDebugUnitTest :app:assembleDebug`
+1. `cargo test`（host）+ host debug 构建 + 交叉编译 `aarch64-linux-android` 的 `fanctld`
+2. 协议冒烟：host 上以 `--fan-path` 指向假 pwm 节点起 daemon，
+   走真实 socket 打 VERSION/STATUS/HISTORY/EVENTS/MODE/PWM/STOP 一轮（`native/smoke_test.py`）
+3. 把二进制放进 `app/src/main/assets/fanctld`
+4. `./gradlew :app:testDebugUnitTest :app:assembleDebug`
+
+运行历史（2h 温度/pwm/事件 ring）每分钟增量落盘到 app 私有目录
+`files/history.csv`、`files/events.csv`，列首为 `wall_ms,gen,daemon_t,...`，
+`gen` 为 daemon 进程世代号，重启归 0 后游标自动重置，不重复、不丢事件。
 
 本地构建需要 JDK 17、Android SDK（compileSdk 36）、NDK 与 Rust：
 
@@ -102,7 +118,7 @@ adb install -r app-debug.apk
 
 ## 待做
 
-- [ ] Java 端接新 daemon 后的整机 APK 验收（当前 daemon 已独立验过，APK 待 CI）
+- [x] Java 端接新 daemon 后的整机 APK 验收（0.2.1 起整机上装，daemon 随 APK 走 assets）
 - [ ] 小组件真机布局验收（当前只有 2×2 文本 + 点击打开）
 - [ ] 曲线编辑器手势验收（拖动/双击新增/长按删除）
 - [ ] 息屏停转与充电狂暴的状态恢复测试

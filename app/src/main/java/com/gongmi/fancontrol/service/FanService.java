@@ -230,20 +230,26 @@ public class FanService extends Service {
 
     private void sendConfig() {
         if (daemon == null) return;
-        daemon.command("CURVE " + Config.curve().serialize());
-        daemon.command("SLOT " + Config.tempSlot());
+        boolean ok = true;
+        String r = daemon.command("CURVE " + Config.curve().serialize());
+        if (!sendOk(r)) { ok = false; Logs.w("Service", "CURVE 下发失败: " + r); }
+        r = daemon.command("SLOT " + Config.tempSlot());
+        if (!sendOk(r)) { ok = false; Logs.w("Service", "SLOT 下发失败: " + r); }
         lastInterval = Config.intervalMs();
-        daemon.command("INTERVAL " + lastInterval);
+        r = daemon.command("INTERVAL " + lastInterval);
+        if (!sendOk(r)) { ok = false; Logs.w("Service", "INTERVAL 下发失败: " + r); }
         mode = Config.mode();
-        String r = daemon.command("MODE " + daemonModeName(mode));
-        if (r == null || !r.startsWith("OK")) {
-            note = "配置下发失败";
-            Logs.w("Service", "MODE 下发失败: " + r);
-        }
+        r = daemon.command("MODE " + daemonModeName(mode));
+        if (!sendOk(r)) { ok = false; Logs.w("Service", "MODE 下发失败: " + r); }
+        if (!ok) note = "配置下发失败";
         // daemon 里 boost/suspended 是锁存标志，可能残留自上一轮会话
         // （如充电加速、息屏停转后 app 进程被杀）。app 侧意图是唯一事实源，
         // 重连时全部按当前配置重新声明一遍。
         resyncLatches();
+    }
+
+    private static boolean sendOk(String r) {
+        return r != null && r.startsWith("OK");
     }
 
     /** Push the app-side latch intent to the daemon after (re)connect. */
@@ -287,7 +293,8 @@ public class FanService extends Service {
         mode = newMode;
         Config.setMode(newMode);
         if (daemon != null) {
-            daemon.command("MODE " + daemonModeName(newMode));
+            String r = daemon.command("MODE " + daemonModeName(newMode));
+            if (!sendOk(r)) note = "模式下发失败";
         }
         restartTick();
     }
@@ -298,8 +305,11 @@ public class FanService extends Service {
         Config.setMode(Config.MODE_MANUAL);
         mode = Config.MODE_MANUAL;
         if (daemon != null) {
-            daemon.command("PWM " + value);
-            daemon.command("MODE manual");
+            String r = daemon.command("PWM " + value);
+            if (sendOk(r)) {
+                r = daemon.command("MODE manual");
+            }
+            if (!sendOk(r)) note = "转速下发失败";
         }
         restartTick();
     }
@@ -399,18 +409,19 @@ public class FanService extends Service {
                 lastDumpedHistT = -1;
                 lastDumpedEvent = null;
             }
+            long wall = System.currentTimeMillis();
             java.util.List<String> hist = daemon.history(120);
             if (hist != null && !hist.isEmpty()) {
                 java.io.File f = new java.io.File(getFilesDir(), HISTORY_FILE);
                 boolean writeHeader = !f.exists() || f.length() == 0;
                 try (java.io.FileOutputStream fos = new java.io.FileOutputStream(f, true)) {
                     if (writeHeader) {
-                        fos.write("daemon_t,temp_milli,pwm,note,profile\n".getBytes());
+                        fos.write("wall_ms,gen,daemon_t,temp_milli,pwm,note,profile\n".getBytes());
                     }
                     for (String l : hist) {
                         long t = parseDaemonT(l);
                         if (t >= 0 && t <= lastDumpedHistT) continue;
-                        fos.write((l + "\n").getBytes());
+                        fos.write((wall + "," + gen + "," + l + "\n").getBytes());
                         if (t >= 0) lastDumpedHistT = t;
                     }
                 }
@@ -420,7 +431,7 @@ public class FanService extends Service {
                 java.io.File f = new java.io.File(getFilesDir(), EVENTS_FILE);
                 boolean writeHeader = !f.exists() || f.length() == 0;
                 try (java.io.FileOutputStream fos = new java.io.FileOutputStream(f, true)) {
-                    if (writeHeader) fos.write("daemon_t,event,detail\n".getBytes());
+                    if (writeHeader) fos.write("wall_ms,gen,daemon_t,event,detail\n".getBytes());
                     int start = 0;
                     if (lastDumpedEvent != null) {
                         int idx = evs.indexOf(lastDumpedEvent);
@@ -428,7 +439,7 @@ public class FanService extends Service {
                     }
                     for (int i = start; i < evs.size(); i++) {
                         String l = evs.get(i);
-                        fos.write((l + "\n").getBytes());
+                        fos.write((wall + "," + gen + "," + l + "\n").getBytes());
                         lastDumpedEvent = l;
                     }
                 }
