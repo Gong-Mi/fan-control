@@ -190,12 +190,16 @@ public class CurveEditorView extends View {
         float pwm = pwmFor(y, top, bottom);
         int insert = 0;
         while (insert < points.size() && points.get(insert).temp < temp) insert++;
-        // keep 1C apart from neighbours
-        if (insert > 0 && temp < points.get(insert - 1).temp + 1f) temp = points.get(insert - 1).temp + 1f;
-        if (insert < points.size() && temp > points.get(insert).temp - 1f) temp = points.get(insert).temp - 1f;
+        // keep 1C apart from neighbours; if neither neighbour leaves room,
+        // give up instead of clamping to an illegal point
+        if (insert > 0) temp = Math.max(temp, points.get(insert - 1).temp + 1f);
+        if (insert < points.size()) {
+            if (temp >= points.get(insert).temp) return;
+            temp = Math.min(temp, points.get(insert).temp - 1f);
+        }
+        if (temp < Curve.MIN_TEMP || temp > Curve.MAX_TEMP) return;
         if (insert > 0) pwm = Math.max(pwm, points.get(insert - 1).pwm);
         if (insert < points.size()) pwm = Math.min(pwm, points.get(insert).pwm);
-        if (temp < Curve.MIN_TEMP || temp > Curve.MAX_TEMP) return;
         points.add(insert, new Curve.Point(temp, pwm));
         invalidate();
         notifyChanged();

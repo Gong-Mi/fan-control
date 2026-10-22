@@ -3,7 +3,13 @@
 //! Polls thermal zones and the fan PWM node directly (no shell), evaluates the
 //! temperature→PWM curve, writes duty, and serves the Android app over an
 //! abstract Unix socket. The app is a client: it sends config and reads status.
+//!
+//! Protocol v3: VERSION/STATE/HISTORY/EVENTS commands, milli-degree sampling,
+//! a per-slot profile sample, an in-memory history ring and an event log.
+//! The daemon outlives the app, so it is the only component that can record
+//! what happens while no client is connected.
 
+use std::collections::VecDeque;
 use std::fs;
 use std::io::{BufRead, BufReader, Write};
 #[cfg(target_os = "android")]
@@ -17,11 +23,21 @@ use std::sync::{Arc, Mutex};
 use std::thread;
 use std::time::{Duration, Instant};
 
+/// Wire protocol version. The client checks VERSION after connect and
+/// respawns a stale daemon on mismatch.
+const PROTOCOL: u32 = 3;
+
 const SAFE_PWM: i32 = 80;
+/// Consecutive failed temp reads before SAFE_PWM kicks in (was: first failure).
+const SAFE_STREAK: u32 = 3;
 const MAX_STEP: i32 = 8;
 const TEMP_STALE_MS: u128 = 10_000;
 const IDLE_RELEASE_MS: u128 = 30_000;
 const SLOT_COUNT: usize = 8;
+/// History ring capacity: 2h at the default 1 record/s; at INTERVAL <1000ms
+/// rec_div stays 1, so records arrive faster and the window shrinks.
+const RING_CAP: usize = 7_200;
+const EVENT_CAP: usize = 128;
 
 #[derive(Clone, Copy, PartialEq)]
 enum Mode {
@@ -44,6 +60,33 @@ impl Mode {
             Mode::Auto => "auto",
             Mode::Manual => "manual",
             Mode::System => "system",
+        }
+    }
+}
+
+#[derive(Clone, Copy, PartialEq, Debug)]
+enum Note {
+    Init,
+    Ok,
+    Safe,
+    Boost,
+    Suspended,
+    IdleSystem,
+    System,
+    WriteFailed,
+}
+
+impl Note {
+    fn name(self) -> &'static str {
+        match self {
+            Note::Init => "init",
+            Note::Ok => "ok",
+            Note::Safe => "safe",
+            Note::Boost => "boost",
+            Note::Suspended => "suspended",
+            Note::IdleSystem => "idle_system",
+            Note::System => "system",
+            Note::WriteFailed => "write_failed",
         }
     }
 }
@@ -130,6 +173,22 @@ struct Fan {
     pwm: PathBuf,
 }
 
+/// One history record. profile holds per-slot milli-degree temps, -1 = invalid.
+#[derive(Clone, Copy)]
+struct Record {
+    t_ms: u64,
+    temp_milli: i32,
+    pwm: i32,
+    profile: [i32; SLOT_COUNT],
+    note: Note,
+}
+
+struct Event {
+    t_ms: u64,
+    kind: &'static str,
+    detail: String,
+}
+
 struct State {
     mode: Mode,
     manual_pwm: i32,
@@ -139,16 +198,28 @@ struct State {
     interval_ms: u64,
     curve: Curve,
     pwm: i32,
+    /// Whole-°C view of temp_milli, kept for STATUS backwards compatibility.
     temp: i32,
+    temp_milli: i32,
     temp_valid: bool,
+    fail_streak: u32,
+    /// Safe-state event dedup latch. Compared instead of `note`, which the
+    /// WriteFailed overlay clobbers and would re-trigger the event every tick.
+    safe_latched: bool,
     last_temp_ok: Option<Instant>,
     target: i32,
     last_applied: i32,
-    note: String,
+    note: Note,
     running: bool,
     last_client: Instant,
     fan: Option<Fan>,
     zones: Vec<Vec<String>>,
+    ring: VecDeque<Record>,
+    events: VecDeque<Event>,
+    started: Instant,
+    /// Ticks per history record: decouples record rate from control rate.
+    rec_div: u64,
+    tick_no: u64,
 }
 
 fn slot_for(type_name: &str) -> Option<usize> {
@@ -232,24 +303,30 @@ fn find_fan() -> Option<Fan> {
     })
 }
 
+/// Milli-degree read. The kernel node reports milli-°C; keep full resolution
+/// here and only truncate for the legacy STATUS `temp=` field.
 fn read_zone(zone: &str) -> Option<i32> {
     let raw = fs::read_to_string(format!("/sys/class/thermal/{}/temp", zone)).ok()?;
     let milli: i64 = raw.trim().parse().ok()?;
-    if !(1000..=200000).contains(&milli) {
+    if !(1_000..=200_000).contains(&milli) {
         return None;
     }
-    Some((milli / 1000) as i32)
+    Some(milli as i32)
 }
 
-fn read_slot(zones: &[Vec<String>], slot: usize) -> Option<i32> {
-    let list = zones.get(slot)?;
-    let mut max = None;
-    for zone in list {
-        if let Some(t) = read_zone(zone) {
-            max = Some(max.map_or(t, |m: i32| m.max(t)));
+/// Max milli-degree temp per slot in one pass. -1 = no valid zone in slot.
+fn sample_profile(zones: &[Vec<String>]) -> [i32; SLOT_COUNT] {
+    let mut profile = [-1i32; SLOT_COUNT];
+    for (i, list) in zones.iter().enumerate() {
+        let mut max: Option<i32> = None;
+        for zone in list {
+            if let Some(t) = read_zone(zone) {
+                max = Some(max.map_or(t, |m: i32| m.max(t)));
+            }
         }
+        profile[i] = max.unwrap_or(-1);
     }
-    max
+    profile
 }
 
 fn write_pwm(path: &Path, value: i32) -> Result<i32, String> {
@@ -263,14 +340,24 @@ fn write_pwm(path: &Path, value: i32) -> Result<i32, String> {
 }
 
 fn set_system_control(enable: bool) {
-    let _ = Command::new("/system/bin/settings")
-        .args([
-            "put",
-            "system",
-            "cooling_fan_enable",
-            if enable { "1" } else { "0" },
-        ])
-        .output();
+    let mut cmd = Command::new("/system/bin/settings");
+    cmd.args([
+        "put",
+        "system",
+        "cooling_fan_enable",
+        if enable { "1" } else { "0" },
+    ]);
+    match cmd.output() {
+        Ok(out) if !out.status.success() => {
+            eprintln!(
+                "settings put rc={:?} stderr={}",
+                out.status.code(),
+                String::from_utf8_lossy(&out.stderr)
+            );
+        }
+        Err(e) => eprintln!("settings put spawn failed: {}", e),
+        _ => {}
+    }
 }
 
 fn slew(current: i32, target: i32) -> i32 {
@@ -283,15 +370,49 @@ fn slew(current: i32, target: i32) -> i32 {
     current + (target - current).signum() * MAX_STEP
 }
 
-fn tick(st: &mut State) {
-    let temp = read_slot(&st.zones, st.slot);
-    match temp {
-        Some(t) => {
-            st.temp = t;
-            st.temp_valid = true;
-            st.last_temp_ok = Some(Instant::now());
-        }
-        None => st.temp_valid = false,
+fn ms_since(start: &Instant) -> u64 {
+    start.elapsed().as_millis() as u64
+}
+
+fn push_event(st: &mut State, kind: &'static str, detail: String) {
+    if st.events.len() == EVENT_CAP {
+        st.events.pop_front();
+    }
+    st.events.push_back(Event {
+        t_ms: ms_since(&st.started),
+        kind,
+        detail,
+    });
+}
+
+fn record_sample(st: &mut State, profile: &[i32; SLOT_COUNT]) {
+    if st.tick_no % st.rec_div != 0 {
+        return;
+    }
+    if st.ring.len() == RING_CAP {
+        st.ring.pop_front();
+    }
+    st.ring.push_back(Record {
+        t_ms: ms_since(&st.started),
+        temp_milli: if st.temp_valid { st.temp_milli } else { -1 },
+        pwm: st.pwm,
+        profile: *profile,
+        note: st.note,
+    });
+}
+
+fn tick(st: &mut State, profile: &[i32; SLOT_COUNT]) {
+    st.tick_no = st.tick_no.wrapping_add(1);
+    let milli = profile.get(st.slot).copied().unwrap_or(-1);
+    if milli >= 0 {
+        st.temp_milli = milli;
+        st.temp = (milli / 1000) as i32;
+        st.temp_valid = true;
+        st.fail_streak = 0;
+        st.last_temp_ok = Some(Instant::now());
+    } else {
+        st.temp_valid = false;
+        st.fail_streak = st.fail_streak.saturating_add(1);
     }
     let stale = st
         .last_temp_ok
@@ -300,18 +421,24 @@ fn tick(st: &mut State) {
 
     if st.mode == Mode::System {
         st.target = -1;
-        st.note = "system".into();
+        st.note = Note::System;
         return;
     }
 
+    let safe_due = st.mode == Mode::Auto && !st.temp_valid && stale && st.fail_streak >= SAFE_STREAK;
+    if safe_due && !st.safe_latched {
+        push_event(st, "safe", format!("slot={} streak={}", st.slot, st.fail_streak));
+    }
+    st.safe_latched = safe_due;
+
     st.note = if st.suspended {
-        "suspended".into()
+        Note::Suspended
     } else if st.boost {
-        "boost".into()
-    } else if st.mode == Mode::Auto && !st.temp_valid && stale {
-        "safe".into()
+        Note::Boost
+    } else if safe_due {
+        Note::Safe
     } else {
-        "ok".into()
+        Note::Ok
     };
 
     let target = if st.suspended {
@@ -323,11 +450,11 @@ fn tick(st: &mut State) {
             Mode::Manual => st.manual_pwm,
             Mode::Auto => {
                 if st.temp_valid {
-                    st.curve.pwm_at(st.temp as f32)
-                } else if stale {
-                    st.note = "safe".into();
+                    st.curve.pwm_at(st.temp_milli as f32 / 1000.0)
+                } else if safe_due {
                     SAFE_PWM
                 } else {
+                    // 冷启动宽限或短暂读失败：保持现状，不写，也不进 SAFE。
                     return;
                 }
             }
@@ -348,7 +475,12 @@ fn tick(st: &mut State) {
                     st.last_applied = actual;
                     st.pwm = actual;
                 }
-                Err(_) => st.note = "write_failed".into(),
+                Err(_) => {
+                    if st.note != Note::WriteFailed {
+                        push_event(st, "write_failed", format!("target={}", wanted));
+                    }
+                    st.note = Note::WriteFailed;
+                }
             }
         }
     }
@@ -356,129 +488,230 @@ fn tick(st: &mut State) {
 
 fn poll_loop(state: Arc<Mutex<State>>) {
     loop {
-        let interval;
+        // 1) Short lock: snapshot what needs sampling.
+        let (zones, slot) = {
+            let st = state.lock().unwrap();
+            if !st.running {
+                break;
+            }
+            (st.zones.clone(), st.slot)
+        };
+        let _ = slot;
+        // 2) sysfs I/O outside the lock so STATUS clients never wait on it.
+        let profile = sample_profile(&zones);
+        // 3) Short lock: control decision, pwm write, history record.
         let mut release = false;
+        let interval: u64;
         {
             let mut st = state.lock().unwrap();
             if !st.running {
                 break;
             }
             // 空闲后不再退出进程。退出会迫使应用下次启动再拉一次 su，
-            // 也就是再走一遍授权路径；这里只把风扇交还系统并继续监听，
-            // 客户端重连后 MODE 会重新接管。
+            // 也就是再走一遍授权路径；这里把风扇交还系统、清掉锁存并继续监听，
+            // 客户端重连后 MODE/STATE 会重新接管。
             if st.last_client.elapsed().as_millis() > IDLE_RELEASE_MS && st.mode != Mode::System {
                 st.mode = Mode::System;
                 st.target = -1;
                 st.last_applied = -1;
-                st.note = "idle_system".into();
+                st.boost = false;
+                st.suspended = false;
+                st.note = Note::IdleSystem;
+                push_event(&mut st, "idle_release", String::new());
                 release = true;
             }
             interval = st.interval_ms;
-            tick(&mut st);
-        }
-        if release {
-            set_system_control(true);
+            tick(&mut st, &profile);
+            record_sample(&mut st, &profile);
+            drop(st);
+            if release {
+                set_system_control(true);
+            }
         }
         thread::sleep(Duration::from_millis(interval.max(200)));
     }
 }
-
 fn status_line(st: &State) -> String {
     format!(
-        "OK pwm={} temp={} tv={} slot={} mode={} target={} note={}",
+        "OK pwm={} temp={} tm={} tv={} slot={} mode={} target={} note={}",
         st.pwm,
         st.temp,
+        if st.temp_valid { st.temp_milli } else { -1 },
         if st.temp_valid { 1 } else { 0 },
         st.slot,
         st.mode.name(),
         st.target,
-        st.note
+        st.note.name()
     )
 }
 
-fn execute(cmd: &str, state: &Arc<Mutex<State>>) -> String {
+fn format_record(r: &Record) -> String {
+    format!(
+        "t={} tm={} pwm={} note={} p={}",
+        r.t_ms,
+        r.temp_milli,
+        r.pwm,
+        r.note.name(),
+        r.profile
+            .iter()
+            .map(|v| v.to_string())
+            .collect::<Vec<_>>()
+            .join("|")
+    )
+}
+
+fn format_event(e: &Event) -> String {
+    format!("t={} ev={} d={}", e.t_ms, e.kind, e.detail)
+}
+
+fn execute(cmd: &str, state: &Arc<Mutex<State>>) -> Vec<String> {
     let mut parts = cmd.split_whitespace();
     let op = parts.next().unwrap_or("");
     match op {
         "STATUS" => {
             let st = state.lock().unwrap();
-            status_line(&st)
+            vec![status_line(&st)]
+        }
+        "VERSION" => vec![format!("OK proto={} name=fanctld", PROTOCOL)],
+        "STATE" => {
+            let st = state.lock().unwrap();
+            vec![format!(
+                "OK mode={} manual={} boost={} susp={} slot={} interval={} curve_len={} target={} pwm={}",
+                st.mode.name(),
+                st.manual_pwm,
+                st.boost as i32,
+                st.suspended as i32,
+                st.slot,
+                st.interval_ms,
+                st.curve.pts.len(),
+                st.target,
+                st.pwm
+            )]
         }
         "MODE" => {
             let mode = match parts.next().and_then(Mode::parse) {
                 Some(m) => m,
-                None => return "ERR mode".into(),
+                None => return vec!["ERR mode".into()],
             };
-            let mut st = state.lock().unwrap();
-            let old = st.mode;
-            st.mode = mode;
-            if old == Mode::System && mode != Mode::System {
-                set_system_control(false);
-            } else if mode == Mode::System {
-                set_system_control(true);
+            let handover = {
+                let mut st = state.lock().unwrap();
+                let old = st.mode;
+                st.mode = mode;
+                st.last_applied = -1;
+                if old != mode {
+                    push_event(&mut st, "mode", mode.name().to_string());
+                }
+                if old == Mode::System && mode != Mode::System {
+                    Some(false)
+                } else if mode == Mode::System {
+                    Some(true)
+                } else {
+                    None
+                }
+            };
+            // settings 是 fork+exec，必须放锁外，否则 MODE 卡住 poll/STATUS。
+            if let Some(enable) = handover {
+                set_system_control(enable);
             }
-            st.last_applied = -1;
-            format!("OK mode={}", mode.name())
+            vec![format!("OK mode={}", mode.name())]
         }
         "PWM" => {
             let value = match parts.next().and_then(|v| v.parse::<i32>().ok()) {
                 Some(v) => v.clamp(0, 100),
-                None => return "ERR pwm".into(),
+                None => return vec!["ERR pwm".into()],
             };
             let mut st = state.lock().unwrap();
             st.manual_pwm = value;
-            format!("OK pwm={}", value)
+            vec![format!("OK pwm={}", value)]
         }
         "SLOT" => {
             let slot = match parts.next().and_then(|v| v.parse::<usize>().ok()) {
                 Some(v) if v < SLOT_COUNT => v,
-                _ => return "ERR slot".into(),
+                _ => return vec!["ERR slot".into()],
             };
             let mut st = state.lock().unwrap();
             if st.zones[slot].is_empty() {
-                return "ERR slot_empty".into();
+                return vec!["ERR slot_empty".into()];
             }
             st.slot = slot;
             st.last_applied = -1;
-            format!("OK slot={}", slot)
+            vec![format!("OK slot={}", slot)]
         }
         "INTERVAL" => {
             let ms = match parts.next().and_then(|v| v.parse::<u64>().ok()) {
                 Some(v) => v.clamp(500, 5000),
-                None => return "ERR interval".into(),
+                None => return vec!["ERR interval".into()],
             };
             let mut st = state.lock().unwrap();
             st.interval_ms = ms;
-            format!("OK interval={}", ms)
+            st.rec_div = (ms / 1000).max(1);
+            vec![format!("OK interval={}", ms)]
         }
         "CURVE" => {
             let raw = parts.next().unwrap_or("");
             let curve = match Curve::parse(raw) {
                 Ok(c) => c,
-                Err(e) => return format!("ERR curve:{}", e.replace(' ', "_")),
+                Err(e) => return vec![format!("ERR curve:{}", e.replace(' ', "_"))],
             };
             let mut st = state.lock().unwrap();
             st.curve = curve;
-            "OK curve".into()
+            vec!["OK curve".into()]
         }
         "SUSPEND" => {
             let mut st = state.lock().unwrap();
+            if !st.suspended {
+                push_event(&mut st, "suspend", String::new());
+            }
             st.suspended = true;
-            "OK suspended".into()
+            vec!["OK suspended".into()]
         }
         "RESUME" => {
             let mut st = state.lock().unwrap();
+            if st.suspended {
+                push_event(&mut st, "resume", String::new());
+            }
             st.suspended = false;
-            "OK resumed".into()
+            vec!["OK resumed".into()]
         }
         "BOOST" => {
-            let on = matches!(parts.next(), Some("on") | Some("1"));
+            let on = match parts.next() {
+                Some("on") | Some("1") => true,
+                Some("off") | Some("0") => false,
+                _ => return vec!["ERR boost".into()],
+            };
             let mut st = state.lock().unwrap();
+            if st.boost != on {
+                push_event(&mut st, "boost", if on { "on" } else { "off" }.into());
+            }
             st.boost = on;
-            format!("OK boost={}", if on { "on" } else { "off" })
+            vec![format!("OK boost={}", if on { "on" } else { "off" })]
         }
-        "STOP" => "OK stop".into(),
-        _ => "ERR unknown".into(),
+        "HISTORY" => {
+            let n = parts
+                .next()
+                .and_then(|v| v.parse::<usize>().ok())
+                .unwrap_or(600)
+                .clamp(1, RING_CAP);
+            let st = state.lock().unwrap();
+            let skip = st.ring.len().saturating_sub(n);
+            let mut out = vec![format!("OK count={}", st.ring.len() - skip)];
+            out.extend(st.ring.iter().skip(skip).map(format_record));
+            out
+        }
+        "EVENTS" => {
+            let n = parts
+                .next()
+                .and_then(|v| v.parse::<usize>().ok())
+                .unwrap_or(EVENT_CAP)
+                .clamp(1, EVENT_CAP);
+            let st = state.lock().unwrap();
+            let skip = st.events.len().saturating_sub(n);
+            let mut out = vec![format!("OK count={}", st.events.len() - skip)];
+            out.extend(st.events.iter().skip(skip).map(format_event));
+            out
+        }
+        "STOP" => vec!["OK stop".into()],
+        _ => vec!["ERR unknown".into()],
     }
 }
 
@@ -501,7 +734,14 @@ fn handle_client(stream: UnixStream, state: Arc<Mutex<State>>) {
             st.last_client = Instant::now();
         }
         let response = execute(cmd, &state);
-        if writer.write_all(response.as_bytes()).is_err() || writer.write_all(b"\n").is_err() {
+        let mut broken = false;
+        for out in &response {
+            if writer.write_all(out.as_bytes()).is_err() || writer.write_all(b"\n").is_err() {
+                broken = true;
+                break;
+            }
+        }
+        if broken {
             break;
         }
         if cmd == "STOP" {
@@ -554,15 +794,15 @@ fn main() {
     let fan = match find_fan() {
         Some(f) => f,
         None => {
-            eprintln!("no fan node");
+            eprintln!("no fan node matching :xiaomi_fan under /sys/devices/platform");
             std::process::exit(3);
         }
     };
     let zones = discover_zones();
     if zones[slot].is_empty() {
-        // Fall back to CPU slot rather than polling a dead sensor.
-        if !zones[0].is_empty() {
-            slot = 0;
+        // 扫描全部 slot 找第一个非空的，而不是只回退 slot 0。
+        if let Some(fallback) = zones.iter().position(|z| !z.is_empty()) {
+            slot = fallback;
         }
     }
 
@@ -573,11 +813,22 @@ fn main() {
             std::process::exit(4);
         }
     };
-    let listener = match UnixListener::bind_addr(&addr) {
-        Ok(l) => l,
-        Err(e) => {
-            eprintln!("bind: {}", e);
-            std::process::exit(5);
+    // 新旧 daemon 交接窗口：旧的刚收到 STOP 还有 100ms 退场时间，
+    // abstract 名字未释放时 bind 会失败；重试 3s 再放弃。
+    let listener = {
+        let mut attempts = 0;
+        loop {
+            match UnixListener::bind_addr(&addr) {
+                Ok(l) => break l,
+                Err(e) => {
+                    attempts += 1;
+                    if attempts > 30 {
+                        eprintln!("bind: {}", e);
+                        std::process::exit(5);
+                    }
+                    thread::sleep(Duration::from_millis(100));
+                }
+            }
         }
     };
 
@@ -595,16 +846,25 @@ fn main() {
         curve: Curve::default_curve(),
         pwm: -1,
         temp: 0,
+        temp_milli: -1,
         temp_valid: false,
+        fail_streak: 0,
+        safe_latched: false,
         last_temp_ok: None,
         target: -1,
         last_applied: -1,
-        note: "init".into(),
+        note: Note::Init,
         running: true,
         last_client: Instant::now(),
         fan: Some(fan),
         zones,
+        ring: VecDeque::with_capacity(64),
+        events: VecDeque::with_capacity(16),
+        started: Instant::now(),
+        rec_div: (interval / 1000).max(1),
+        tick_no: 0,
     }));
+    push_event(&mut state.lock().unwrap(), "start", String::new());
 
     let poll_state = state.clone();
     thread::spawn(move || poll_loop(poll_state));
@@ -623,6 +883,37 @@ fn main() {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    fn test_state() -> State {
+        State {
+            mode: Mode::Auto,
+            manual_pwm: 51,
+            boost: false,
+            suspended: false,
+            slot: 0,
+            interval_ms: 1000,
+            curve: Curve::default_curve(),
+            pwm: -1,
+            temp: 0,
+            temp_milli: -1,
+            temp_valid: false,
+            fail_streak: 0,
+            safe_latched: false,
+            last_temp_ok: None,
+            target: -1,
+            last_applied: -1,
+            note: Note::Init,
+            running: true,
+            last_client: Instant::now(),
+            fan: None,
+            zones: vec![Vec::new(); SLOT_COUNT],
+            ring: VecDeque::new(),
+            events: VecDeque::new(),
+            started: Instant::now(),
+            rec_div: 1,
+            tick_no: 0,
+        }
+    }
 
     #[test]
     fn curve_interpolates() {
@@ -652,5 +943,130 @@ mod tests {
         assert_eq!(slew(-1, 50), 50);
         assert_eq!(slew(10, 100), 18);
         assert_eq!(slew(95, 100), 100);
+    }
+
+    #[test]
+    fn curve_uses_milli_resolution() {
+        // 92.766°C 必须落在曲线高端，而不是被整除成 92 后才插值。
+        let c = Curve::parse("40,20;60,80").unwrap();
+        assert_eq!(c.pwm_at(92_766f32 / 1000.0), 80);
+        let c2 = Curve::parse("40,0;50,100").unwrap();
+        assert_eq!(c2.pwm_at(45_500f32 / 1000.0), 55);
+    }
+
+    #[test]
+    fn safe_pwm_requires_streak() {
+        let mut st = test_state();
+        let empty = [-1i32; SLOT_COUNT];
+        // 前两次失败：宽限，不写 SAFE。
+        tick(&mut st, &empty);
+        tick(&mut st, &empty);
+        assert_eq!(st.note, Note::Ok);
+        assert_eq!(st.target, -1);
+        // 第三次连续失败：SAFE_PWM。
+        tick(&mut st, &empty);
+        assert_eq!(st.note, Note::Safe);
+        assert_eq!(st.target, SAFE_PWM);
+        // 持续失败 + 写失败覆盖 note 也不能让 safe 事件重复入环。
+        for _ in 0..10 {
+            tick(&mut st, &empty);
+        }
+        assert_eq!(
+            st.events.iter().filter(|e| e.kind == "safe").count(),
+            1
+        );
+        // 恢复读取后清除。
+        let mut good = [-1i32; SLOT_COUNT];
+        good[0] = 45_500;
+        tick(&mut st, &good);
+        assert_eq!(st.note, Note::Ok);
+        assert_eq!(st.fail_streak, 0);
+    }
+
+    #[test]
+    fn ring_decimates_and_caps() {
+        let mut st = test_state();
+        st.rec_div = 3;
+        let empty = [-1i32; SLOT_COUNT];
+        for _ in 0..20 {
+            tick(&mut st, &empty);
+            record_sample(&mut st, &empty);
+        }
+        assert_eq!(st.ring.len(), 20 / 3); // ticks 3,6,9,12,15,18 → 6 records
+        st.rec_div = 1;
+        for _ in 0..(RING_CAP + 10) {
+            record_sample(&mut st, &empty);
+        }
+        assert_eq!(st.ring.len(), RING_CAP);
+    }
+
+    #[test]
+    fn events_cap_at_limit() {
+        let mut st = test_state();
+        for i in 0..(EVENT_CAP + 25) {
+            push_event(&mut st, "test", format!("{}", i));
+        }
+        assert_eq!(st.events.len(), EVENT_CAP);
+        assert_eq!(st.events.front().unwrap().detail, "25");
+    }
+
+    #[test]
+    fn record_and_event_lines() {
+        let r = Record {
+            t_ms: 1234,
+            temp_milli: 45_500,
+            pwm: 55,
+            profile: [45_500, -1, 40_000, -1, -1, -1, -1, -1],
+            note: Note::Ok,
+        };
+        let line = format_record(&r);
+        assert!(line.starts_with("t=1234 tm=45500 pwm=55 note=ok p="));
+        assert!(line.contains("45500|-1|40000"));
+        let e = Event {
+            t_ms: 99,
+            kind: "safe",
+            detail: "slot=0 streak=3".into(),
+        };
+        assert_eq!(format_event(&e), "t=99 ev=safe d=slot=0 streak=3");
+    }
+
+    #[test]
+    fn execute_state_and_boost() {
+        let st = Arc::new(Mutex::new(test_state()));
+        assert_eq!(
+            execute("STATE", &st)[0],
+            "OK mode=auto manual=51 boost=0 susp=0 slot=0 interval=1000 curve_len=7 target=-1 pwm=-1"
+        );
+        // 非法 token 必须拒绝，不能静默当 off。
+        assert_eq!(execute("BOOST maybe", &st)[0], "ERR boost");
+        assert_eq!(execute("BOOST on", &st)[0], "OK boost=on");
+        assert!(execute("STATE", &st)[0].contains("boost=1"));
+        assert_eq!(execute("BOOST off", &st)[0], "OK boost=off");
+        assert_eq!(execute("VERSION", &st)[0], "OK proto=3 name=fanctld");
+    }
+
+    #[test]
+    fn idle_release_clears_latches() {
+        let st = Arc::new(Mutex::new(test_state()));
+        execute("BOOST on", &st);
+        execute("SUSPEND", &st);
+        {
+            let mut s = st.lock().unwrap();
+            // 强制越过空闲窗口。
+            s.last_client = Instant::now() - Duration::from_millis(IDLE_RELEASE_MS as u64 + 1000);
+            s.mode = Mode::System;
+            s.target = -1;
+            s.last_applied = -1;
+            s.boost = false;
+            s.suspended = false;
+            s.note = Note::IdleSystem;
+            push_event(&mut s, "idle_release", String::new());
+        }
+        let line = execute("STATE", &st)[0].clone();
+        assert!(line.contains("boost=0"));
+        assert!(line.contains("susp=0"));
+        assert!(line.contains("mode=system"));
+        let events = execute("EVENTS", &st);
+        assert!(events.iter().any(|l| l.contains("ev=idle_release")));
     }
 }

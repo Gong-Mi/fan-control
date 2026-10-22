@@ -26,19 +26,24 @@ import java.util.concurrent.TimeUnit;
  * No shell command runs per tick.
  */
 public final class NativeDaemon {
+    /** Must match fanctld's PROTOCOL const; bump together with native. */
+    public static final int EXPECTED_PROTOCOL = 3;
+
     public static final class Status {
         public final int pwm;
         public final int temp;
+        public final int tempMilli;
         public final int slot;
         public final int target;
         public final boolean tempValid;
         public final String mode;
         public final String note;
 
-        Status(int pwm, int temp, int slot, int target, boolean tempValid,
+        Status(int pwm, int temp, int tempMilli, int slot, int target, boolean tempValid,
                String mode, String note) {
             this.pwm = pwm;
             this.temp = temp;
+            this.tempMilli = tempMilli;
             this.slot = slot;
             this.target = target;
             this.tempValid = tempValid;
@@ -62,6 +67,8 @@ public final class NativeDaemon {
     private long lastAttemptMs;
     private long spawnStartedAt;
     private long cooldownUntil;
+    /** 每次 spawn() 成功 +1；FanService 用它检测 daemon 进程换代并重置落盘游标。 */
+    private long spawnGeneration;
 
     public NativeDaemon(Context context) {
         this.context = context.getApplicationContext();
@@ -71,7 +78,18 @@ public final class NativeDaemon {
     public synchronized boolean ensureStarted() {
         if (isConnected()) return true;
         // 守护进程常驻：先直接连 socket，能连上就不需要再拉 su。
-        if (connect()) return true;
+        if (connect()) {
+            // 版本握手：连上的可能是更新前留下的旧 daemon（协议不同），
+            // mismatch 时用 socket 让它自退（STOP 不需要 su），下一轮重新拉新二进制。
+            if (protocolMatches()) return true;
+            Logs.w("Daemon", "fanctld 协议不匹配，发送 STOP 重新拉起");
+            commandLocked("STOP");
+            closeQuietly(false);
+            try { Thread.sleep(300); } catch (InterruptedException e) {
+                Thread.currentThread().interrupt();
+                return false;
+            }
+        }
 
         long now = SystemClock.elapsedRealtime();
         if (now < cooldownUntil) return false;
@@ -128,6 +146,28 @@ public final class NativeDaemon {
                 && SystemClock.elapsedRealtime() - spawnStartedAt < SPAWN_TIMEOUT_MS;
     }
 
+    /** After connect(): true if the running daemon speaks our protocol. */
+    private boolean protocolMatches() {
+        String v = commandLocked("VERSION");
+        if (v == null) return false; // 老 daemon 不认识 VERSION → 视为陈旧
+        try {
+            int proto = parseKv(v).get("proto") == null
+                    ? -1 : Integer.parseInt(parseKv(v).get("proto"));
+            return proto == EXPECTED_PROTOCOL;
+        } catch (NumberFormatException e) {
+            return false;
+        }
+    }
+
+    private static java.util.Map<String, String> parseKv(String line) {
+        java.util.Map<String, String> kv = new HashMap<>();
+        for (String token : line.split(" ")) {
+            int eq = token.indexOf('=');
+            if (eq > 0) kv.put(token.substring(0, eq), token.substring(eq + 1));
+        }
+        return kv;
+    }
+
     public synchronized String command(String cmd) {
         if (!ensureStarted()) return null;
         String response = commandLocked(cmd);
@@ -138,15 +178,12 @@ public final class NativeDaemon {
     public Status status() {
         String line = command("STATUS");
         if (line == null || !line.startsWith("OK ")) return null;
-        Map<String, String> kv = new HashMap<>();
-        for (String token : line.split(" ")) {
-            int eq = token.indexOf('=');
-            if (eq > 0) kv.put(token.substring(0, eq), token.substring(eq + 1));
-        }
+        Map<String, String> kv = parseKv(line);
         try {
             return new Status(
                     parseInt(kv.get("pwm"), 0),
                     parseInt(kv.get("temp"), 0),
+                    parseInt(kv.get("tm"), -1),
                     parseInt(kv.get("slot"), 0),
                     parseInt(kv.get("target"), -1),
                     "1".equals(kv.get("tv")),
@@ -155,6 +192,80 @@ public final class NativeDaemon {
         } catch (Exception e) {
             return null;
         }
+    }
+
+    /** Latched daemon-side state; used to resync after reconnect. */
+    public static final class DaemonState {
+        public final String mode;
+        public final int manualPwm;
+        public final boolean boost;
+        public final boolean suspended;
+        public final int slot;
+        public final long intervalMs;
+
+        DaemonState(String mode, int manualPwm, boolean boost, boolean suspended,
+                    int slot, long intervalMs) {
+            this.mode = mode;
+            this.manualPwm = manualPwm;
+            this.boost = boost;
+            this.suspended = suspended;
+            this.slot = slot;
+            this.intervalMs = intervalMs;
+        }
+    }
+
+    public DaemonState state() {
+        String line = command("STATE");
+        if (line == null || !line.startsWith("OK ")) return null;
+        Map<String, String> kv = parseKv(line);
+        try {
+            return new DaemonState(
+                    kv.getOrDefault("mode", "auto"),
+                    parseInt(kv.get("manual"), 51),
+                    "1".equals(kv.get("boost")),
+                    "1".equals(kv.get("susp")),
+                    parseInt(kv.get("slot"), 0),
+                    parseLong(kv.get("interval"), 1000));
+        } catch (Exception e) {
+            return null;
+        }
+    }
+
+    /**
+     * Latest n history lines ("t=.. tm=.. pwm=.. note=.. p=.."), oldest first;
+     * null if the daemon has none (old protocol or read failure).
+     * Callers must run on the owning handler thread: the multi-line response is
+     * read outside the method lock, so concurrent commands would interleave.
+     */
+    public java.util.List<String> history(int n) {
+        return readMulti("HISTORY " + Math.max(1, n));
+    }
+
+    /** Latest n event lines ("t=.. ev=.. d=.."), oldest first. Same thread rule as history(). */
+    public java.util.List<String> events(int n) {
+        return readMulti("EVENTS " + Math.max(1, n));
+    }
+
+    private java.util.List<String> readMulti(String cmd) {
+        String first = command(cmd);
+        if (first == null || !first.startsWith("OK ")) return null;
+        int count;
+        try {
+            count = Integer.parseInt(parseKv(first).getOrDefault("count", "0"));
+        } catch (NumberFormatException e) {
+            return null;
+        }
+        java.util.List<String> out = new java.util.ArrayList<>(count);
+        for (int i = 0; i < count; i++) {
+            try {
+                String l = reader.readLine();
+                if (l == null) break;
+                out.add(l);
+            } catch (IOException e) {
+                break;
+            }
+        }
+        return out;
     }
 
     public synchronized void stop() {
@@ -166,6 +277,11 @@ public final class NativeDaemon {
 
     public synchronized boolean isConnected() {
         return socket != null && socket.isConnected();
+    }
+
+    /** 每次成功 spawn 一个新 daemon 进程 +1；进程换代时调用方应丢弃按旧进程解释的游标。 */
+    public long spawnGeneration() {
+        return spawnGeneration;
     }
 
     private boolean installBinary() {
@@ -195,7 +311,11 @@ public final class NativeDaemon {
         File binary = new File(context.getFilesDir(), "fanctld");
         File log = new File(context.getFilesDir(), "fanctld.log");
         if (log.length() > 64 * 1024) log.delete();
-        String cmd = "exec " + binary.getAbsolutePath()
+        // 先杀掉所有残留 fanctld（重装后 UID 变化会让旧 daemon 绑在连不上的
+        // 旧名字上成为孤儿；二进制路径不变，pidof 能全部找到）。旧 socket 名
+        // 随进程退出释放，新实例 bind 不会撞名。此时新的还没启动，误杀不存在。
+        String cmd = "kill -TERM $(pidof fanctld) 2>/dev/null; sleep 0.3; exec "
+                + binary.getAbsolutePath()
                 + " --name " + socketName
                 + " --interval " + Config.intervalMs()
                 + " --mode " + modeName(Config.mode())
@@ -207,6 +327,7 @@ public final class NativeDaemon {
             pb.redirectOutput(ProcessBuilder.Redirect.appendTo(log));
             process = pb.start();
             spawnStartedAt = SystemClock.elapsedRealtime();
+            spawnGeneration++;
             Logs.i("Daemon", "启动 fanctld: " + cmd);
             return true;
         } catch (IOException e) {
@@ -281,6 +402,11 @@ public final class NativeDaemon {
     private static int parseInt(String s, int fallback) {
         if (s == null) return fallback;
         try { return Integer.parseInt(s); } catch (NumberFormatException e) { return fallback; }
+    }
+
+    private static long parseLong(String s, long fallback) {
+        if (s == null) return fallback;
+        try { return Long.parseLong(s); } catch (NumberFormatException e) { return fallback; }
     }
 
     private static String modeName(int mode) {

@@ -79,6 +79,14 @@ public class FanService extends Service {
     private long lastNotifyMs;
     private long lastWidgetMs;
     private long lastChargeCheckMs;
+    private long lastHistoryDumpMs;
+    private String lastDumpedEvent;
+    private long lastDumpedHistT = -1;
+    private long lastDumpGen = -1;
+
+    private static final long HISTORY_DUMP_MS = 60_000;
+    private static final String HISTORY_FILE = "history.csv";
+    private static final String EVENTS_FILE = "events.csv";
 
     private final Runnable tick = new Runnable() {
         @Override public void run() {
@@ -232,6 +240,34 @@ public class FanService extends Service {
             note = "配置下发失败";
             Logs.w("Service", "MODE 下发失败: " + r);
         }
+        // daemon 里 boost/suspended 是锁存标志，可能残留自上一轮会话
+        // （如充电加速、息屏停转后 app 进程被杀）。app 侧意图是唯一事实源，
+        // 重连时全部按当前配置重新声明一遍。
+        resyncLatches();
+    }
+
+    /** Push the app-side latch intent to the daemon after (re)connect. */
+    private void resyncLatches() {
+        if (daemon == null) return;
+        // 重连时 charging 还是上电初值，必须现取，否则充电加速会丢一帧。
+        updateCharging();
+        boolean wantBoost = Config.chargeBoost() && charging && mode != Config.MODE_SYSTEM;
+        boostSent = wantBoost;
+        daemon.command("BOOST " + (wantBoost ? "on" : "off"));
+        // 息屏停转生效中进程被杀又重连时，不能无条件 RESUME——下一次
+        // SCREEN_OFF 可能永远不来，风扇会在息屏时全速转。
+        if (Config.screenOffStop() && screenOff) {
+            daemon.command("SUSPEND");
+        } else {
+            daemon.command("RESUME");
+        }
+    }
+
+    private void updateCharging() {
+        BatteryManager bm = (BatteryManager) getSystemService(BATTERY_SERVICE);
+        int bstatus = bm == null ? -1 : bm.getIntProperty(BatteryManager.BATTERY_PROPERTY_STATUS);
+        charging = bstatus == BatteryManager.BATTERY_STATUS_CHARGING
+                || bstatus == BatteryManager.BATTERY_STATUS_FULL;
     }
 
     /** 只由用户显式触发；清掉冷却后再拉一次 su。 */
@@ -310,10 +346,7 @@ public class FanService extends Service {
 
         if (now - lastChargeCheckMs > 5000) {
             lastChargeCheckMs = now;
-            BatteryManager bm = (BatteryManager) getSystemService(BATTERY_SERVICE);
-            int bstatus = bm == null ? -1 : bm.getIntProperty(BatteryManager.BATTERY_PROPERTY_STATUS);
-            charging = bstatus == BatteryManager.BATTERY_STATUS_CHARGING
-                    || bstatus == BatteryManager.BATTERY_STATUS_FULL;
+            updateCharging();
             boolean wantBoost = Config.chargeBoost() && charging && mode != Config.MODE_SYSTEM;
             if (wantBoost != boostSent) {
                 boostSent = wantBoost;
@@ -339,6 +372,81 @@ public class FanService extends Service {
         if (now - lastWidgetMs >= 2000) {
             lastWidgetMs = now;
             FanWidget.updateAll(this, rpm, status.pwm, status.temp, mode);
+        }
+
+        maybeDumpHistory();
+    }
+
+    /**
+     * Pull the daemon-side ring buffer into CSV files in app-private storage.
+     * Every 60s. Both streams are appended incrementally with monotonic
+     * daemon-side cursors (t= counter): history skips everything up to the
+     * last dumped t, events skip up to the last dumped line. When the daemon
+     * process is respawned its t restarts at 0, so a spawnGeneration change
+     * resets both cursors. If the event cursor has been evicted from the
+     * 128-entry window (>128 events between dumps) we rewrite the whole list:
+     * a few duplicates beat silent loss.
+     */
+    private void maybeDumpHistory() {
+        if (daemon == null) return;
+        long now = SystemClock.elapsedRealtime();
+        if (now - lastHistoryDumpMs < HISTORY_DUMP_MS) return;
+        lastHistoryDumpMs = now;
+        try {
+            long gen = daemon.spawnGeneration();
+            if (gen != lastDumpGen) {
+                lastDumpGen = gen;
+                lastDumpedHistT = -1;
+                lastDumpedEvent = null;
+            }
+            java.util.List<String> hist = daemon.history(120);
+            if (hist != null && !hist.isEmpty()) {
+                java.io.File f = new java.io.File(getFilesDir(), HISTORY_FILE);
+                boolean writeHeader = !f.exists() || f.length() == 0;
+                try (java.io.FileOutputStream fos = new java.io.FileOutputStream(f, true)) {
+                    if (writeHeader) {
+                        fos.write("daemon_t,temp_milli,pwm,note,profile\n".getBytes());
+                    }
+                    for (String l : hist) {
+                        long t = parseDaemonT(l);
+                        if (t >= 0 && t <= lastDumpedHistT) continue;
+                        fos.write((l + "\n").getBytes());
+                        if (t >= 0) lastDumpedHistT = t;
+                    }
+                }
+            }
+            java.util.List<String> evs = daemon.events(128);
+            if (evs != null && !evs.isEmpty()) {
+                java.io.File f = new java.io.File(getFilesDir(), EVENTS_FILE);
+                boolean writeHeader = !f.exists() || f.length() == 0;
+                try (java.io.FileOutputStream fos = new java.io.FileOutputStream(f, true)) {
+                    if (writeHeader) fos.write("daemon_t,event,detail\n".getBytes());
+                    int start = 0;
+                    if (lastDumpedEvent != null) {
+                        int idx = evs.indexOf(lastDumpedEvent);
+                        start = idx >= 0 ? idx + 1 : 0;
+                    }
+                    for (int i = start; i < evs.size(); i++) {
+                        String l = evs.get(i);
+                        fos.write((l + "\n").getBytes());
+                        lastDumpedEvent = l;
+                    }
+                }
+            }
+        } catch (Exception e) {
+            Logs.w("Service", "历史落盘失败: " + e.getMessage());
+        }
+    }
+
+    /** Leading "t=<millis>" of a daemon CSV line, -1 when unparseable. */
+    private static long parseDaemonT(String line) {
+        if (line == null || !line.startsWith("t=")) return -1;
+        int end = line.indexOf(' ');
+        String raw = end < 0 ? line.substring(2) : line.substring(2, end);
+        try {
+            return Long.parseLong(raw);
+        } catch (NumberFormatException e) {
+            return -1;
         }
     }
 
