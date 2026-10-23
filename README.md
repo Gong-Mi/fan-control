@@ -2,7 +2,7 @@
 
 REDMI K90 Max / Ultra 内置风扇的第三方控制应用，完全重写版。
 
-当前版本：0.3.1（固定 debug 签名；控制循环在 Rust root 守护进程 fanctld）
+当前版本：0.3.2（固定 debug 签名；控制循环在 Rust root 守护进程 fanctld）
 
 ## 为什么重写
 
@@ -47,21 +47,28 @@ REDMI K90 Max / Ultra 内置风扇的第三方控制应用，完全重写版。
   `STATUS / MODE / PWM / SLOT / INTERVAL / CURVE / SUSPEND / RESUME / BOOST / STOP`。
 - **授权只发生一次**：CI 用仓库内固定的 `keystore/debug.p12` 签名，APK 可
   `adb install -r` 覆盖升级，应用 UID 不变；Magisk 的 su 授权按 uid 持久化，
-  所以升级不会重新弹授权。`fanctld` 空闲 30s 只把控制交还系统、保持监听，
+  所以升级不会重新弹授权。`fanctld` 空闲 5 分钟只把控制交还系统、保持监听，
   下次打开应用直接连 socket，不再拉 su；su 启动 60s 超时 + 失败冷却 60s，
   避免反复弹窗；状态栏点按可手动重试。
 - **曲线**：Rust 与 Java 双重校验：温度严格递增、PWM 不随温度下降、2–12 点；
   Rust 侧 13 个单测（含 fallback 与 socket 凭证），Java 侧保留曲线插值单测。
 - **安全**：daemon 侧 `getsockopt(SO_PEERCRED)` 校验对端 uid——只有本应用、
   root、shell 能连 socket；本机其它 App 即使知道 abstract 名字也会被拒。
-  daemon 30s 收不到任何客户端命令会交还系统控制（`cooling_fan_enable=1`）
+  daemon 5 分钟收不到任何客户端命令会交还系统控制（`cooling_fan_enable=1`）
   并保持监听，不再自杀；`STOP` 同样先恢复系统控制再退出。
 - **已知失败模式**：`fanctld` 被 SIGKILL/panic 时风扇停在最后 duty，且系统
   热控保持关闭，直到 app 下一轮 STATUS 失败触发 respawn 自愈（秒级窗口）；
   app 与 daemon 同时死亡时由系统热控兜底（daemon 进程退出后
   `cooling_fan_enable` 状态由系统决定，见下条交还逻辑）。
+  **MIUI 后台管控是真凶**：省电策略/无自启动权限会杀掉前台服务，实测
+  出现 30–50 分钟无客户端的空窗（`events.csv` 里 `idle_release` 与
+  `mode` 事件的大间隔）。需要用户在系统设置里给本应用：
+  自启动=允许、省电策略=无限制，并可执行
+  `adb shell cmd deviceidle whitelist +com.gongmi.fancontrol`。
+  空窗期间 daemon 现在会保持曲线控制 **5 分钟** 再交还系统（原 30s，
+  交还太急导致系统热控（高负载下风扇响应差）接管时温度飙升）。
 - **状态机**：优先级 `suspended > boost > fallback > safe > ok`；
-  daemon 自治 `idle_release`（30s 无客户端 → 回 system 模式并交还系统），
+  daemon 自治 `idle_release`（5 分钟无客户端 → 回 system 模式并交还系统），
   app 重连后按 `screenOff` / 充电状态 / 配置重新声明全部锁存意图。
 - **UI**：单页仪表盘（RPM 圆弧 + 温度 + PWM + 模式段控件 + 预设）、曲线编辑页、设置页。
   UI 只读 `Telemetry` 快照，不直接碰 root。

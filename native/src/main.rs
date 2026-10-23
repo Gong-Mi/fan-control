@@ -88,7 +88,7 @@ const SAFE_PWM: i32 = 80;
 const SAFE_STREAK: u32 = 3;
 const MAX_STEP: i32 = 8;
 const TEMP_STALE_MS: u128 = 10_000;
-const IDLE_RELEASE_MS: u128 = 30_000;
+const IDLE_RELEASE_MS: u128 = 300_000;
 const SLOT_COUNT: usize = 8;
 /// History ring capacity: 2h at the default 1 record/s; at INTERVAL <1000ms
 /// rec_div stays 1, so records arrive faster and the window shrinks.

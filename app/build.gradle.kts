@@ -10,8 +10,8 @@ android {
         applicationId = "com.gongmi.fancontrol"
         minSdk = 35
         targetSdk = 36
-        versionCode = 5
-        versionName = "0.3.1"
+        versionCode = 6
+        versionName = "0.3.2"
     }
 
     // 固定 debug 签名：CI 每次构建都用同一把 key，APK 可以 install -r 覆盖升级，
