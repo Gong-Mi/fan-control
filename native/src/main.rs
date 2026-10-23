@@ -397,25 +397,47 @@ fn write_pwm(path: &Path, value: i32) -> Result<i32, String> {
     Ok(actual)
 }
 
-fn set_system_control(enable: bool) {
-    let mut cmd = Command::new("/system/bin/settings");
-    cmd.args([
-        "put",
-        "system",
-        "cooling_fan_enable",
-        if enable { "1" } else { "0" },
-    ]);
-    match cmd.output() {
-        Ok(out) if !out.status.success() => {
-            eprintln!(
-                "settings put rc={:?} stderr={}",
-                out.status.code(),
-                String::from_utf8_lossy(&out.stderr)
-            );
-        }
-        Err(e) => eprintln!("settings put spawn failed: {}", e),
-        _ => {}
+fn read_system_control() -> Option<i32> {
+    let out = Command::new("/system/bin/settings")
+        .args(["get", "system", "cooling_fan_enable"])
+        .output()
+        .ok()?;
+    if !out.status.success() {
+        return None;
     }
+    String::from_utf8_lossy(&out.stdout).trim().parse().ok()
+}
+
+/// 接管/交还系统风扇调度。Settings 的开关就是 Settings.System
+/// cooling_fan_enable（CoolingFanEnableController 同 key 同表），写入是
+/// 异步生效，必须读回校验；失败重试一次，最终失败返回 false 让调用方
+/// 记入事件环——静默的交还失败正是"控制掉了"的隐藏来源之一。
+fn set_system_control(enable: bool) -> bool {
+    let want = if enable { 1 } else { 0 };
+    let arg = if enable { "1" } else { "0" };
+    for attempt in 0..2 {
+        let status = Command::new("/system/bin/settings")
+            .args(["put", "system", "cooling_fan_enable", arg])
+            .output()
+            .map(|o| (o.status.success(), o.stderr));
+        match status {
+            Ok((true, _)) => match read_system_control() {
+                Some(v) if v == want => return true,
+                other => eprintln!(
+                    "settings readback mismatch: want {} got {:?} (attempt {})",
+                    want, other, attempt
+                ),
+            },
+            Ok((false, stderr)) => eprintln!(
+                "settings put rc failed stderr={} (attempt {})",
+                String::from_utf8_lossy(&stderr),
+                attempt
+            ),
+            Err(e) => eprintln!("settings put spawn failed: {} (attempt {})", e, attempt),
+        }
+        thread::sleep(Duration::from_millis(300));
+    }
+    false
 }
 
 fn slew(current: i32, target: i32) -> i32 {
@@ -590,8 +612,9 @@ fn poll_loop(state: Arc<Mutex<State>>) {
             tick(&mut st, &profile);
             record_sample(&mut st, &profile);
             drop(st);
-            if release {
-                set_system_control(true);
+            if release && !set_system_control(true) {
+                let mut st = state.lock().unwrap();
+                push_event(&mut st, "handover_fail", "release".into());
             }
         }
         thread::sleep(Duration::from_millis(interval.max(200)));
@@ -677,7 +700,14 @@ fn execute(cmd: &str, state: &Arc<Mutex<State>>) -> Vec<String> {
             };
             // settings 是 fork+exec，必须放锁外，否则 MODE 卡住 poll/STATUS。
             if let Some(enable) = handover {
-                set_system_control(enable);
+                if !set_system_control(enable) {
+                    let mut st = state.lock().unwrap();
+                    push_event(
+                        &mut st,
+                        "handover_fail",
+                        if enable { "release" } else { "takeover" }.into(),
+                    );
+                }
             }
             vec![format!("OK mode={}", mode.name())]
         }
@@ -815,8 +845,9 @@ fn handle_client(stream: UnixStream, state: Arc<Mutex<State>>) {
                 let st = state.lock().unwrap();
                 st.mode
             };
-            if mode != Mode::System {
-                set_system_control(true);
+            if mode != Mode::System && !set_system_control(true) {
+                let mut st = state.lock().unwrap();
+                push_event(&mut st, "handover_fail", "release".into());
             }
             thread::sleep(Duration::from_millis(100));
             std::process::exit(0);
@@ -915,10 +946,6 @@ fn main() {
         }
     };
 
-    if mode != Mode::System {
-        set_system_control(false);
-    }
-
     let state = Arc::new(Mutex::new(State {
         mode,
         manual_pwm: 51,
@@ -948,6 +975,14 @@ fn main() {
         tick_no: 0,
     }));
     push_event(&mut state.lock().unwrap(), "start", String::new());
+
+    if mode != Mode::System && !set_system_control(false) {
+        push_event(
+            &mut state.lock().unwrap(),
+            "handover_fail",
+            "takeover".into(),
+        );
+    }
 
     let poll_state = state.clone();
     thread::spawn(move || poll_loop(poll_state));
