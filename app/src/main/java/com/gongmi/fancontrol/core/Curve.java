@@ -38,23 +38,23 @@ public final class Curve {
 
     public static Curve defaults() {
         return new Curve(list(
-                35, 0,
-                40, 30,
-                45, 55,
-                50, 75,
-                55, 88,
+                37, 0,
+                38, 30,
+                42, 45,
+                48, 70,
+                54, 86,
                 60, 100,
                 75, 100));
     }
 
     public static Curve quiet() {
         return new Curve(list(
-                38, 0,
-                45, 25,
-                52, 45,
-                60, 65,
-                70, 85,
-                80, 100));
+                40, 0,
+                41, 30,
+                48, 45,
+                56, 65,
+                66, 85,
+                78, 100));
     }
 
     public static Curve balanced() {

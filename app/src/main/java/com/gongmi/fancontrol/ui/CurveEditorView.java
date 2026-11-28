@@ -32,6 +32,8 @@ public class CurveEditorView extends View {
     private static final long DOUBLE_TAP_MS = 300;
 
     private final Paint grid = new Paint(Paint.ANTI_ALIAS_FLAG);
+    private final Paint whineFill = new Paint(Paint.ANTI_ALIAS_FLAG);
+    private final Paint whineText = new Paint(Paint.ANTI_ALIAS_FLAG);
     private final Paint line = new Paint(Paint.ANTI_ALIAS_FLAG);
     private final Paint point = new Paint(Paint.ANTI_ALIAS_FLAG);
     private final Paint text = new Paint(Paint.ANTI_ALIAS_FLAG);
@@ -62,6 +64,10 @@ public class CurveEditorView extends View {
         super(context, attrs);
         grid.setColor(ContextCompat.getColor(context, R.color.stroke));
         grid.setStrokeWidth(dp(1));
+        whineFill.setStyle(Paint.Style.FILL);
+        whineFill.setColor(0x26FF5252);
+        whineText.setColor(0xCCFF6E6E);
+        whineText.setTextSize(dp(10));
         line.setStyle(Paint.Style.STROKE);
         line.setStrokeWidth(dp(2.5f));
         line.setStrokeCap(Paint.Cap.ROUND);
@@ -95,6 +101,13 @@ public class CurveEditorView extends View {
         float top = dp(10);
         float bottom = getHeight() - dp(26);
         if (right <= left || bottom <= top) return;
+
+        float y30 = yFor(30, top, bottom);
+        canvas.drawRect(left, y30, right, bottom, whineFill);
+        whineText.setTextAlign(Paint.Align.RIGHT);
+        canvas.drawText("马达电啸区（刺耳，建议 0% 或 ≥30%）", right - dp(6), bottom - dp(8), whineText);
+        text.setTextAlign(Paint.Align.LEFT);
+        canvas.drawText("风噪区", left + dp(6), top + dp(12), text);
 
         text.setTextAlign(Paint.Align.RIGHT);
         for (int pwm = 0; pwm <= 100; pwm += 20) {

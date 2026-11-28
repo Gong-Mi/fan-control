@@ -19,10 +19,10 @@ use std::os::fd::AsRawFd;
 use std::os::linux::net::SocketAddrExt;
 use std::os::unix::net::{SocketAddr, UnixListener, UnixStream};
 use std::path::{Path, PathBuf};
-use std::process::Command;
+use std::sync::atomic::{AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex};
 use std::thread;
-use std::time::{Duration, Instant};
+use std::time::{Duration, Instant, SystemTime};
 
 /// Linux SO_PEERCRED via raw syscalls — std has no credential API and the
 /// daemon stays dependency-free. On Android every local app can reach the
@@ -81,7 +81,10 @@ fn uid_allowed(uid: u32, app_uid: u32) -> bool {
 
 /// Wire protocol version. The client checks VERSION after connect and
 /// respawns a stale daemon on mismatch.
-const PROTOCOL: u32 = 3;
+mod ownership;
+use ownership::{Control, Owner};
+
+const PROTOCOL: u32 = 4;
 
 const SAFE_PWM: i32 = 80;
 /// Consecutive failed temp reads before SAFE_PWM kicks in (was: first failure).
@@ -94,6 +97,8 @@ const SLOT_COUNT: usize = 8;
 /// rec_div stays 1, so records arrive faster and the window shrinks.
 const RING_CAP: usize = 7_200;
 const EVENT_CAP: usize = 128;
+const MAX_CLIENTS: usize = 16;
+const CLIENT_READ_TIMEOUT: Duration = Duration::from_secs(30);
 
 #[derive(Clone, Copy, PartialEq)]
 enum Mode {
@@ -158,11 +163,11 @@ impl Curve {
     fn default_curve() -> Curve {
         Curve {
             pts: vec![
-                (35.0, 0.0),
-                (40.0, 30.0),
-                (45.0, 55.0),
-                (50.0, 75.0),
-                (55.0, 88.0),
+                (37.0, 0.0),
+                (38.0, 30.0),
+                (42.0, 45.0),
+                (48.0, 70.0),
+                (54.0, 86.0),
                 (60.0, 100.0),
                 (75.0, 100.0),
             ],
@@ -249,6 +254,10 @@ struct Event {
 
 struct State {
     mode: Mode,
+    owner: Owner,
+    release_retry_at: Option<Instant>,
+    build_id: String,
+    born: u128,
     manual_pwm: i32,
     boost: bool,
     suspended: bool,
@@ -266,10 +275,10 @@ struct State {
     safe_latched: bool,
     last_temp_ok: Option<Instant>,
     target: i32,
-    last_applied: i32,
+    initial_pwm: bool,
     note: Note,
     running: bool,
-    last_client: Instant,
+    lease_renewed: Instant,
     fan: Option<Fan>,
     zones: Vec<Vec<String>>,
     ring: VecDeque<Record>,
@@ -355,7 +364,13 @@ fn find_fan() -> Option<Fan> {
     let mut found = Vec::new();
     walk(Path::new("/sys/devices/platform"), 3, &mut found);
     // Prefer the ODM instance when both ODM and SOC nodes exist.
-    found.sort_by_key(|p| if p.to_string_lossy().contains("odm:") { 0 } else { 1 });
+    found.sort_by_key(|p| {
+        if p.to_string_lossy().contains("odm:") {
+            0
+        } else {
+            1
+        }
+    });
     found.first().map(|p| Fan {
         pwm: p.join("pwm_duty"),
     })
@@ -387,57 +402,28 @@ fn sample_profile(zones: &[Vec<String>]) -> [i32; SLOT_COUNT] {
     profile
 }
 
-fn write_pwm(path: &Path, value: i32) -> Result<i32, String> {
-    fs::write(path, format!("{}\n", value)).map_err(|e| e.to_string())?;
-    let actual = fs::read_to_string(path)
+fn read_pwm(path: &Path) -> Result<i32, String> {
+    let value = fs::read_to_string(path)
         .map_err(|e| e.to_string())?
         .trim()
         .parse::<i32>()
         .map_err(|e| e.to_string())?;
-    Ok(actual)
+    if (0..=100).contains(&value) {
+        Ok(value)
+    } else {
+        Err("out of range PWM".into())
+    }
 }
 
-fn read_system_control() -> Option<i32> {
-    let out = Command::new("/system/bin/settings")
-        .args(["get", "system", "cooling_fan_enable"])
-        .output()
-        .ok()?;
-    if !out.status.success() {
-        return None;
-    }
-    String::from_utf8_lossy(&out.stdout).trim().parse().ok()
-}
-
-/// 接管/交还系统风扇调度。Settings 的开关就是 Settings.System
-/// cooling_fan_enable（CoolingFanEnableController 同 key 同表），写入是
-/// 异步生效，必须读回校验；失败重试一次，最终失败返回 false 让调用方
-/// 记入事件环——静默的交还失败正是"控制掉了"的隐藏来源之一。
-fn set_system_control(enable: bool) -> bool {
-    let want = if enable { 1 } else { 0 };
-    let arg = if enable { "1" } else { "0" };
-    for attempt in 0..2 {
-        let status = Command::new("/system/bin/settings")
-            .args(["put", "system", "cooling_fan_enable", arg])
-            .output()
-            .map(|o| (o.status.success(), o.stderr));
-        match status {
-            Ok((true, _)) => match read_system_control() {
-                Some(v) if v == want => return true,
-                other => eprintln!(
-                    "settings readback mismatch: want {} got {:?} (attempt {})",
-                    want, other, attempt
-                ),
-            },
-            Ok((false, stderr)) => eprintln!(
-                "settings put rc failed stderr={} (attempt {})",
-                String::from_utf8_lossy(&stderr),
-                attempt
-            ),
-            Err(e) => eprintln!("settings put spawn failed: {} (attempt {})", e, attempt),
-        }
-        thread::sleep(Duration::from_millis(300));
-    }
-    false
+fn write_pwm(path: &Path, value: i32) -> Result<i32, String> {
+    // Don't create missing driver nodes; read back the value after every write.
+    fs::OpenOptions::new()
+        .write(true)
+        .truncate(true)
+        .open(path)
+        .and_then(|mut f| writeln!(f, "{value}"))
+        .map_err(|e| e.to_string())?;
+    read_pwm(path)
 }
 
 fn slew(current: i32, target: i32) -> i32 {
@@ -487,8 +473,17 @@ fn tick(st: &mut State, profile: &[i32; SLOT_COUNT]) {
     // 控制输入优先选中槽；选中槽失效时回退到全槽最大值，只有整个
     // 热感 picture 都丢了才走 SAFE——避免"CPU 区读失败但电池 70°C
     // 时按 SAFE_PWM=80 裸跑"的盲区。
-    let fallback = profile.iter().copied().filter(|v| *v >= 0).max().unwrap_or(-1);
-    let milli = if slot_milli >= 0 { slot_milli } else { fallback };
+    let fallback = profile
+        .iter()
+        .copied()
+        .filter(|v| *v >= 0)
+        .max()
+        .unwrap_or(-1);
+    let milli = if slot_milli >= 0 {
+        slot_milli
+    } else {
+        fallback
+    };
     let using_fallback = slot_milli < 0 && milli >= 0;
     if milli >= 0 {
         st.temp_milli = milli;
@@ -505,15 +500,22 @@ fn tick(st: &mut State, profile: &[i32; SLOT_COUNT]) {
         .map(|i| i.elapsed().as_millis() > TEMP_STALE_MS)
         .unwrap_or(true);
 
-    if st.mode == Mode::System {
+    if let Some(fan) = &st.fan {
+        st.pwm = read_pwm(&fan.pwm).unwrap_or(-1);
+    }
+    if st.owner != Owner::Daemon {
         st.target = -1;
-        st.note = Note::System;
         return;
     }
 
-    let safe_due = st.mode == Mode::Auto && !st.temp_valid && stale && st.fail_streak >= SAFE_STREAK;
+    let safe_due =
+        st.mode == Mode::Auto && !st.temp_valid && stale && st.fail_streak >= SAFE_STREAK;
     if safe_due && !st.safe_latched {
-        push_event(st, "safe", format!("slot={} streak={}", st.slot, st.fail_streak));
+        push_event(
+            st,
+            "safe",
+            format!("slot={} streak={}", st.slot, st.fail_streak),
+        );
     }
     st.safe_latched = safe_due;
 
@@ -551,19 +553,20 @@ fn tick(st: &mut State, profile: &[i32; SLOT_COUNT]) {
     };
     st.target = target;
 
-    let wanted = if st.mode == Mode::Auto && !st.suspended {
-        slew(st.last_applied, target)
+    let wanted = if st.mode == Mode::Auto && !st.suspended && !st.initial_pwm {
+        slew(st.pwm, target)
     } else {
         target
     };
-    if st.last_applied != wanted {
+    if st.pwm != wanted {
         if let Some(fan) = &st.fan {
             match write_pwm(&fan.pwm, wanted) {
                 Ok(actual) => {
-                    st.last_applied = actual;
                     st.pwm = actual;
+                    st.initial_pwm = false;
                 }
                 Err(_) => {
+                    st.pwm = read_pwm(&fan.pwm).unwrap_or(-1);
                     if st.note != Note::WriteFailed {
                         push_event(st, "write_failed", format!("target={}", wanted));
                     }
@@ -571,66 +574,63 @@ fn tick(st: &mut State, profile: &[i32; SLOT_COUNT]) {
                 }
             }
         }
+    } else {
+        st.initial_pwm = false;
     }
 }
 
-fn poll_loop(state: Arc<Mutex<State>>) {
+fn poll_loop(state: Arc<Mutex<State>>, control: Arc<Control>) {
     loop {
-        // 1) Short lock: snapshot what needs sampling.
-        let (zones, slot) = {
+        let zones = {
             let st = state.lock().unwrap();
             if !st.running {
                 break;
             }
-            (st.zones.clone(), st.slot)
+            st.zones.clone()
         };
-        let _ = slot;
-        // 2) sysfs I/O outside the lock so STATUS clients never wait on it.
         let profile = sample_profile(&zones);
-        // 3) Short lock: control decision, pwm write, history record.
-        let mut release = false;
-        let interval: u64;
+        let interval;
         {
+            let _gate = control.gate.lock().unwrap();
+            let (expired, retry) = {
+                let st = state.lock().unwrap();
+                if !st.running {
+                    break;
+                }
+                (
+                    st.owner == Owner::Daemon
+                        && st.lease_renewed.elapsed().as_millis() > IDLE_RELEASE_MS,
+                    st.release_retry_at.is_some_and(|t| Instant::now() >= t),
+                )
+            };
+            if expired || retry {
+                control.release(&state, expired);
+            }
             let mut st = state.lock().unwrap();
-            if !st.running {
-                break;
-            }
-            // 空闲后不再退出进程。退出会迫使应用下次启动再拉一次 su，
-            // 也就是再走一遍授权路径；这里把风扇交还系统、清掉锁存并继续监听，
-            // 客户端重连后 MODE/STATE 会重新接管。
-            if st.last_client.elapsed().as_millis() > IDLE_RELEASE_MS && st.mode != Mode::System {
-                st.mode = Mode::System;
-                st.target = -1;
-                st.last_applied = -1;
-                st.boost = false;
-                st.suspended = false;
-                st.note = Note::IdleSystem;
-                push_event(&mut st, "idle_release", String::new());
-                release = true;
-            }
             interval = st.interval_ms;
             tick(&mut st, &profile);
             record_sample(&mut st, &profile);
-            drop(st);
-            if release && !set_system_control(true) {
-                let mut st = state.lock().unwrap();
-                push_event(&mut st, "handover_fail", "release".into());
-            }
         }
         thread::sleep(Duration::from_millis(interval.max(200)));
     }
 }
+
 fn status_line(st: &State) -> String {
     format!(
-        "OK pwm={} temp={} tm={} tv={} slot={} mode={} target={} note={}",
+        "OK pwm={} pv={} temp={} tm={} tv={} slot={} mode={} target={} owner={} note={}",
         st.pwm,
+        i32::from(st.pwm >= 0),
         st.temp,
         if st.temp_valid { st.temp_milli } else { -1 },
         if st.temp_valid { 1 } else { 0 },
         st.slot,
         st.mode.name(),
         st.target,
-        st.note.name()
+        st.owner.name(),
+        match st.owner {
+            Owner::TakingOver | Owner::ReleasePending => st.owner.name(),
+            _ => st.note.name(),
+        }
     )
 }
 
@@ -653,15 +653,29 @@ fn format_event(e: &Event) -> String {
     format!("t={} ev={} d={}", e.t_ms, e.kind, e.detail)
 }
 
-fn execute(cmd: &str, state: &Arc<Mutex<State>>) -> Vec<String> {
+fn execute(cmd: &str, state: &Arc<Mutex<State>>, control: &Control) -> Vec<String> {
     let mut parts = cmd.split_whitespace();
     let op = parts.next().unwrap_or("");
+    let read_only = matches!(op, "STATUS" | "STATE" | "VERSION" | "HISTORY" | "EVENTS");
+    let _gate = (!read_only).then(|| control.gate.lock().unwrap());
+    if !state.lock().unwrap().running {
+        return vec!["ERR stopped".into()];
+    }
     match op {
         "STATUS" => {
             let st = state.lock().unwrap();
             vec![status_line(&st)]
         }
-        "VERSION" => vec![format!("OK proto={} name=fanctld", PROTOCOL)],
+        "VERSION" => {
+            let st = state.lock().unwrap();
+            vec![format!(
+                "OK proto={} name=fanctld build={} pid={} born={}",
+                PROTOCOL,
+                st.build_id,
+                std::process::id(),
+                st.born
+            )]
+        }
         "STATE" => {
             let st = state.lock().unwrap();
             vec![format!(
@@ -678,38 +692,36 @@ fn execute(cmd: &str, state: &Arc<Mutex<State>>) -> Vec<String> {
             )]
         }
         "MODE" => {
-            let mode = match parts.next().and_then(Mode::parse) {
-                Some(m) => m,
-                None => return vec!["ERR mode".into()],
+            let Some(mode) = parts.next().and_then(Mode::parse) else {
+                return vec!["ERR mode".into()];
             };
-            let handover = {
-                let mut st = state.lock().unwrap();
-                let old = st.mode;
-                st.mode = mode;
-                st.last_applied = -1;
-                if old != mode {
-                    push_event(&mut st, "mode", mode.name().to_string());
+            let manual = match parts.next() {
+                None => None,
+                Some(arg) if mode == Mode::Manual && parts.next().is_none() => {
+                    match arg.parse::<i32>() {
+                        Ok(v) if (0..=100).contains(&v) => Some(v),
+                        _ => return vec!["ERR pwm".into()],
+                    }
                 }
-                if old == Mode::System && mode != Mode::System {
-                    Some(false)
-                } else if mode == Mode::System {
-                    Some(true)
-                } else {
-                    None
-                }
+                _ => return vec!["ERR mode".into()],
             };
-            // settings 是 fork+exec，必须放锁外，否则 MODE 卡住 poll/STATUS。
-            if let Some(enable) = handover {
-                if !set_system_control(enable) {
-                    let mut st = state.lock().unwrap();
-                    push_event(
-                        &mut st,
-                        "handover_fail",
-                        if enable { "release" } else { "takeover" }.into(),
-                    );
+            if mode == Mode::System {
+                if !control.release(state, false) {
+                    return vec!["ERR handover_release".into()];
                 }
+            } else if !control.take(state, mode, manual) {
+                return vec!["ERR handover_takeover".into()];
             }
             vec![format!("OK mode={}", mode.name())]
+        }
+        "RENEW" => {
+            let mut st = state.lock().unwrap();
+            if st.owner != Owner::Daemon || st.lease_renewed.elapsed().as_millis() > IDLE_RELEASE_MS
+            {
+                return vec!["ERR no_control_lease".into()];
+            }
+            st.lease_renewed = Instant::now();
+            vec!["OK renewed".into()]
         }
         "PWM" => {
             let value = match parts.next().and_then(|v| v.parse::<i32>().ok()) {
@@ -730,7 +742,7 @@ fn execute(cmd: &str, state: &Arc<Mutex<State>>) -> Vec<String> {
                 return vec!["ERR slot_empty".into()];
             }
             st.slot = slot;
-            st.last_applied = -1;
+            st.initial_pwm = true;
             vec![format!("OK slot={}", slot)]
         }
         "INTERVAL" => {
@@ -806,12 +818,20 @@ fn execute(cmd: &str, state: &Arc<Mutex<State>>) -> Vec<String> {
             out.extend(st.events.iter().skip(skip).map(format_event));
             out
         }
-        "STOP" => vec!["OK stop".into()],
+        "STOP" if parts.next().is_none() => {
+            if !control.release(state, false) {
+                return vec!["ERR handover_release".into()];
+            }
+            state.lock().unwrap().running = false;
+            vec!["OK stop".into()]
+        }
         _ => vec!["ERR unknown".into()],
     }
 }
 
-fn handle_client(stream: UnixStream, state: Arc<Mutex<State>>) {
+fn handle_client(stream: UnixStream, state: Arc<Mutex<State>>, control: Arc<Control>) {
+    let _ = stream.set_write_timeout(Some(Duration::from_secs(2)));
+    let _ = stream.set_read_timeout(Some(CLIENT_READ_TIMEOUT));
     let mut writer = match stream.try_clone() {
         Ok(s) => s,
         Err(_) => return,
@@ -826,10 +846,8 @@ fn handle_client(stream: UnixStream, state: Arc<Mutex<State>>) {
         if cmd.is_empty() {
             continue;
         }
-        if let Ok(mut st) = state.lock() {
-            st.last_client = Instant::now();
-        }
-        let response = execute(cmd, &state);
+        let response = execute(cmd, &state, &control);
+        let stop = response.first().is_some_and(|l| l == "OK stop");
         let mut broken = false;
         for out in &response {
             if writer.write_all(out.as_bytes()).is_err() || writer.write_all(b"\n").is_err() {
@@ -837,20 +855,32 @@ fn handle_client(stream: UnixStream, state: Arc<Mutex<State>>) {
                 break;
             }
         }
+        // An acknowledged release cannot be undone even if the requester left.
+        if stop {
+            std::process::exit(0);
+        }
         if broken {
             break;
         }
-        if cmd == "STOP" {
-            let mode = {
-                let st = state.lock().unwrap();
-                st.mode
-            };
-            if mode != Mode::System && !set_system_control(true) {
-                let mut st = state.lock().unwrap();
-                push_event(&mut st, "handover_fail", "release".into());
+    }
+}
+
+fn abstract_addr(name: &[u8]) -> std::io::Result<SocketAddr> {
+    SocketAddr::from_abstract_name(name)
+}
+
+pub(crate) fn bind_abstract_with_retry(addr: &SocketAddr) -> std::io::Result<UnixListener> {
+    let mut attempts = 0;
+    loop {
+        match UnixListener::bind_addr(addr) {
+            Ok(l) => return Ok(l),
+            Err(e) => {
+                attempts += 1;
+                if attempts > 30 {
+                    return Err(e);
+                }
+                thread::sleep(Duration::from_millis(100));
             }
-            thread::sleep(Duration::from_millis(100));
-            std::process::exit(0);
         }
     }
 }
@@ -858,7 +888,10 @@ fn handle_client(stream: UnixStream, state: Arc<Mutex<State>>) {
 fn main() {
     let mut name = String::new();
     let mut interval: u64 = 1000;
-    let mut mode = Mode::Auto;
+    let mut mode = Mode::System;
+    let mut build_id = "dev".to_string();
+    let mut super_mode = false;
+    let mut guarded = false;
     let mut slot: usize = 0;
     let mut app_uid: u32 = 0;
     let mut fan_path: Option<PathBuf> = None;
@@ -882,6 +915,23 @@ fn main() {
                 slot = args[i + 1].parse().unwrap_or(0).min(SLOT_COUNT - 1);
                 i += 2;
             }
+            "--build-id" if i + 1 < args.len() => {
+                let id = &args[i + 1];
+                if id.len() != 64 || !id.bytes().all(|b| b.is_ascii_hexdigit()) {
+                    eprintln!("invalid build id");
+                    std::process::exit(2);
+                }
+                build_id = id.to_owned();
+                i += 2;
+            }
+            "--supervise" => {
+                super_mode = true;
+                i += 1;
+            }
+            "--guarded-worker" => {
+                guarded = true;
+                i += 1;
+            }
             // 测试/调试：跳过 :xiaomi_fan 发现直接用给定 pwm 节点。
             "--fan-path" if i + 1 < args.len() => {
                 fan_path = Some(PathBuf::from(args[i + 1].clone()));
@@ -901,6 +951,22 @@ fn main() {
         std::process::exit(2);
     }
 
+    if super_mode {
+        match ownership::supervise(&name, &args) {
+            Ok(code) => std::process::exit(code),
+            Err(e) => {
+                eprintln!("supervisor: {e}");
+                std::process::exit(5);
+            }
+        }
+    }
+    let control = match Control::new(guarded) {
+        Ok(c) => Arc::new(c),
+        Err(e) => {
+            eprintln!("guard channel: {e}");
+            std::process::exit(5);
+        }
+    };
     let fan = match fan_path {
         Some(p) => Some(Fan { pwm: p }),
         None => find_fan(),
@@ -920,7 +986,7 @@ fn main() {
         }
     }
 
-    let addr = match SocketAddr::from_abstract_name(name.as_bytes()) {
+    let addr = match abstract_addr(name.as_bytes()) {
         Ok(a) => a,
         Err(e) => {
             eprintln!("addr: {}", e);
@@ -929,25 +995,28 @@ fn main() {
     };
     // 新旧 daemon 交接窗口：旧的刚收到 STOP 还有 100ms 退场时间，
     // abstract 名字未释放时 bind 会失败；重试 3s 再放弃。
-    let listener = {
-        let mut attempts = 0;
-        loop {
-            match UnixListener::bind_addr(&addr) {
-                Ok(l) => break l,
-                Err(e) => {
-                    attempts += 1;
-                    if attempts > 30 {
-                        eprintln!("bind: {}", e);
-                        std::process::exit(5);
-                    }
-                    thread::sleep(Duration::from_millis(100));
-                }
-            }
+    let listener = match bind_abstract_with_retry(&addr) {
+        Ok(l) => l,
+        Err(e) => {
+            eprintln!("bind: {}", e);
+            std::process::exit(5);
         }
     };
 
+    let owner = if ownership::read_system_control() == Some(1) {
+        Owner::System
+    } else {
+        Owner::Unverified
+    };
     let state = Arc::new(Mutex::new(State {
-        mode,
+        mode: Mode::System,
+        owner,
+        release_retry_at: None,
+        build_id,
+        born: SystemTime::now()
+            .duration_since(SystemTime::UNIX_EPOCH)
+            .unwrap_or_default()
+            .as_nanos(),
         manual_pwm: 51,
         boost: false,
         suspended: false,
@@ -962,10 +1031,10 @@ fn main() {
         safe_latched: false,
         last_temp_ok: None,
         target: -1,
-        last_applied: -1,
+        initial_pwm: true,
         note: Note::Init,
         running: true,
-        last_client: Instant::now(),
+        lease_renewed: Instant::now(),
         fan: Some(fan),
         zones,
         ring: VecDeque::with_capacity(64),
@@ -976,30 +1045,36 @@ fn main() {
     }));
     push_event(&mut state.lock().unwrap(), "start", String::new());
 
-    if mode != Mode::System && !set_system_control(false) {
-        push_event(
-            &mut state.lock().unwrap(),
-            "handover_fail",
-            "takeover".into(),
-        );
+    if mode != Mode::System {
+        let _gate = control.gate.lock().unwrap();
+        control.take(&state, mode, None);
     }
-
     let poll_state = state.clone();
-    thread::spawn(move || poll_loop(poll_state));
+    let poll_control = control.clone();
+    thread::spawn(move || poll_loop(poll_state, poll_control));
 
+    let active_clients = Arc::new(AtomicUsize::new(0));
     for stream in listener.incoming() {
         match stream {
-            Ok(s) => {
-                match peer_uid(&s) {
-                    Some(uid) if uid_allowed(uid, app_uid) => {
-                        let client_state = state.clone();
-                        thread::spawn(move || handle_client(s, client_state));
+            Ok(s) => match peer_uid(&s) {
+                Some(uid) if uid_allowed(uid, app_uid) => {
+                    if active_clients.load(Ordering::Acquire) >= MAX_CLIENTS {
+                        eprintln!("too many active clients, rejecting uid {uid}");
+                        continue;
                     }
-                    other => {
-                        eprintln!("client uid {:?} rejected", other);
-                    }
+                    active_clients.fetch_add(1, Ordering::AcqRel);
+                    let client_state = state.clone();
+                    let client_control = control.clone();
+                    let counter = active_clients.clone();
+                    thread::spawn(move || {
+                        handle_client(s, client_state, client_control);
+                        counter.fetch_sub(1, Ordering::AcqRel);
+                    });
                 }
-            }
+                other => {
+                    eprintln!("client uid {:?} rejected", other);
+                }
+            },
             Err(_) => break,
         }
     }
@@ -1012,6 +1087,10 @@ mod tests {
     fn test_state() -> State {
         State {
             mode: Mode::Auto,
+            owner: Owner::Daemon,
+            release_retry_at: None,
+            build_id: "test".into(),
+            born: 0,
             manual_pwm: 51,
             boost: false,
             suspended: false,
@@ -1026,10 +1105,10 @@ mod tests {
             safe_latched: false,
             last_temp_ok: None,
             target: -1,
-            last_applied: -1,
+            initial_pwm: true,
             note: Note::Init,
             running: true,
-            last_client: Instant::now(),
+            lease_renewed: Instant::now(),
             fan: None,
             zones: vec![Vec::new(); SLOT_COUNT],
             ring: VecDeque::new(),
@@ -1096,10 +1175,7 @@ mod tests {
         for _ in 0..10 {
             tick(&mut st, &empty);
         }
-        assert_eq!(
-            st.events.iter().filter(|e| e.kind == "safe").count(),
-            1
-        );
+        assert_eq!(st.events.iter().filter(|e| e.kind == "safe").count(), 1);
         // 恢复读取后清除。
         let mut good = [-1i32; SLOT_COUNT];
         good[0] = 45_500;
@@ -1196,41 +1272,27 @@ mod tests {
 
     #[test]
     fn execute_state_and_boost() {
+        let control = Control::new(false).unwrap();
         let st = Arc::new(Mutex::new(test_state()));
         assert_eq!(
-            execute("STATE", &st)[0],
+            execute("STATE", &st, &control)[0],
             "OK mode=auto manual=51 boost=0 susp=0 slot=0 interval=1000 curve_len=7 target=-1 pwm=-1"
         );
         // 非法 token 必须拒绝，不能静默当 off。
-        assert_eq!(execute("BOOST maybe", &st)[0], "ERR boost");
-        assert_eq!(execute("BOOST on", &st)[0], "OK boost=on");
-        assert!(execute("STATE", &st)[0].contains("boost=1"));
-        assert_eq!(execute("BOOST off", &st)[0], "OK boost=off");
-        assert_eq!(execute("VERSION", &st)[0], "OK proto=3 name=fanctld");
+        assert_eq!(execute("BOOST maybe", &st, &control)[0], "ERR boost");
+        assert_eq!(execute("BOOST on", &st, &control)[0], "OK boost=on");
+        assert!(execute("STATE", &st, &control)[0].contains("boost=1"));
+        assert_eq!(execute("BOOST off", &st, &control)[0], "OK boost=off");
+        assert!(execute("VERSION", &st, &control)[0]
+            .starts_with("OK proto=4 name=fanctld build=test pid="));
     }
 
     #[test]
-    fn idle_release_clears_latches() {
+    fn expired_lease_cannot_be_resurrected_by_renew() {
+        let control = Control::new(false).unwrap();
         let st = Arc::new(Mutex::new(test_state()));
-        execute("BOOST on", &st);
-        execute("SUSPEND", &st);
-        {
-            let mut s = st.lock().unwrap();
-            // 强制越过空闲窗口。
-            s.last_client = Instant::now() - Duration::from_millis(IDLE_RELEASE_MS as u64 + 1000);
-            s.mode = Mode::System;
-            s.target = -1;
-            s.last_applied = -1;
-            s.boost = false;
-            s.suspended = false;
-            s.note = Note::IdleSystem;
-            push_event(&mut s, "idle_release", String::new());
-        }
-        let line = execute("STATE", &st)[0].clone();
-        assert!(line.contains("boost=0"));
-        assert!(line.contains("susp=0"));
-        assert!(line.contains("mode=system"));
-        let events = execute("EVENTS", &st);
-        assert!(events.iter().any(|l| l.contains("ev=idle_release")));
+        assert_eq!(execute("RENEW", &st, &control)[0], "OK renewed");
+        st.lock().unwrap().lease_renewed = Instant::now() - Duration::from_secs(310);
+        assert_eq!(execute("RENEW", &st, &control)[0], "ERR no_control_lease");
     }
 }

@@ -2,7 +2,7 @@
 
 REDMI K90 Max / Ultra 内置风扇的第三方控制应用，完全重写版。
 
-当前版本：0.3.3（固定 debug 签名；控制循环在 Rust root 守护进程 fanctld）
+最近发布：0.3.3（固定 debug 签名）。以下描述当前源码的行为；控制循环在 Rust root 守护进程 fanctld。
 
 ## 为什么重写
 
@@ -43,32 +43,32 @@ REDMI K90 Max / Ultra 内置风扇的第三方控制应用，完全重写版。
   `SAFE_PWM = 80`（偏热方向安全，绝不因 0°C 停转）。
 - **转速**：Java 直接订阅 `xiaomi.sensor.fan_speed`（type `33171234`），无需 root；
   daemon 不参与转速显示。
-- **IPC**：抽象 Unix socket（`fanctl_v2_<uid>`），行协议
-  `STATUS / MODE / PWM / SLOT / INTERVAL / CURVE / SUSPEND / RESUME / BOOST / STOP`。
+- **IPC**：本地抽象 Unix socket（`fanctl_v2_<uid>`），`VERSION` 校验协议 v4、对端进程和
+  APK 内 daemon 的 SHA-256。`STATUS` 区分已确认的控制权、交接中和 PWM 无有效回读；
+  `MODE manual <pwm>` 一次设置手动模式和保存的档位，`RENEW` 续控制租约，只读查询不会续约。
 - **授权只发生一次**：CI 用仓库内固定的 `keystore/debug.p12` 签名，APK 可
   `adb install -r` 覆盖升级，应用 UID 不变；Magisk 的 su 授权按 uid 持久化，
   所以升级不会重新弹授权。`fanctld` 空闲 5 分钟只把控制交还系统、保持监听，
-  下次打开应用直接连 socket，不再拉 su；su 启动 60s 超时 + 失败冷却 60s，
-  避免反复弹窗；状态栏点按可手动重试。
+  下次打开应用直接连 socket，不再拉 su。重连失败时后台只探测 socket；仅显式启动、
+  手动重试，或用户已启用的开机启动，可发起一次 su。超时后不会杀还活着的守护进程重试。
 - **曲线**：Rust 与 Java 双重校验：温度严格递增、PWM 不随温度下降、2–12 点；
   Rust 侧 13 个单测（含 fallback 与 socket 凭证），Java 侧保留曲线插值单测。
-- **安全**：daemon 侧 `getsockopt(SO_PEERCRED)` 校验对端 uid——只有本应用、
-  root、shell 能连 socket；本机其它 App 即使知道 abstract 名字也会被拒。
-  daemon 5 分钟收不到任何客户端命令会交还系统控制（`cooling_fan_enable=1`）
-  并保持监听，不再自杀；`STOP` 同样先恢复系统控制再退出。
-- **已知失败模式**：`fanctld` 被 SIGKILL/panic 时风扇停在最后 duty，且系统
-  热控保持关闭，直到 app 下一轮 STATUS 失败触发 respawn 自愈（秒级窗口）；
-  app 与 daemon 同时死亡时由系统热控兜底（daemon 进程退出后
-  `cooling_fan_enable` 状态由系统决定，见下条交还逻辑）。
-  **MIUI 后台管控是真凶**：省电策略/无自启动权限会杀掉前台服务，实测
+- **交接**：接管、交还、`STOP` 和 PWM 写入串行，设置开关读回符合请求后才确认交接。
+  交还未确认时停止写 PWM、保留进程并重试。App 停止控制发 `MODE system`，不杀 daemon；
+  只有 `STOP` 在确认交还后才退出。默认启动不接管风扇。
+- **失效恢复**：App 以 `--supervise` 启动独立守护进程，守护进程独占系统设置写入；
+  worker 异常退出时，守护进程等待未完成的写入结算，再尝试恢复系统开关。
+  如果 worker 与守护进程同时被杀，或系统设置服务长时间失效，不能保证交还。
+  本地 socket 校验对端 UID；daemon 接受本应用、root、shell，App 要求 root 对端。
+- **MIUI 后台管控**：省电策略/无自启动权限会杀掉前台服务，旧版曾实测
   出现 30–50 分钟无客户端的空窗（`events.csv` 里 `idle_release` 与
   `mode` 事件的大间隔）。需要用户在系统设置里给本应用：
   自启动=允许、省电策略=无限制，并可执行
   `adb shell cmd deviceidle whitelist +com.gongmi.fancontrol`。
   空窗期间 daemon 现在会保持曲线控制 **5 分钟** 再交还系统（原 30s，
   交还太急导致系统热控（高负载下风扇响应差）接管时温度飙升）。
-- **状态机**：优先级 `suspended > boost > fallback > safe > ok`；
-  daemon 自治 `idle_release`（5 分钟无客户端 → 回 system 模式并交还系统），
+- **状态机**：温度策略保持 `suspended > boost > fallback > safe > ok`；
+  daemon 自治 `idle_release`（5 分钟未续控制租约 → 尝试交还系统，保持监听），
   app 重连后按 `screenOff` / 充电状态 / 配置重新声明全部锁存意图。
 - **UI**：单页仪表盘（RPM 圆弧 + 温度 + PWM + 模式段控件 + 预设）、曲线编辑页、设置页。
   UI 只读 `Telemetry` 快照，不直接碰 root。
@@ -77,9 +77,9 @@ REDMI K90 Max / Ultra 内置风扇的第三方控制应用，完全重写版。
 ## 构建
 
 GitHub Actions：`.github/workflows/android.yml`，push 到 `main` 会依次：
-1. `cargo test`（host）+ host debug 构建 + 交叉编译 `aarch64-linux-android` 的 `fanctld`
-2. 协议冒烟：host 上以 `--fan-path` 指向假 pwm 节点起 daemon，
-   走真实 socket 打 VERSION/STATUS/HISTORY/EVENTS/MODE/PWM/STOP 一轮（`native/smoke_test.py`）
+1. `cargo test`（host）+ 交叉编译 `aarch64-linux-android` 的 `fanctld`
+2. `python3 native/smoke_test.py`：非 root 编译和运行隔离副本，真实 socket 驱动假设置、
+   假温度与假 PWM，测试交接失败/乱序、worker 被杀、空闲重连、PWM 读回等；不接触系统风扇。
 3. 把二进制放进 `app/src/main/assets/fanctld`
 4. `./gradlew :app:testDebugUnitTest :app:assembleDebug`
 

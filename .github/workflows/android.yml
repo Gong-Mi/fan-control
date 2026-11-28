@@ -36,14 +36,13 @@ jobs:
           echo "NDK: $NDK_DIR"
           export CARGO_TARGET_AARCH64_LINUX_ANDROID_LINKER="$NDK_DIR/toolchains/llvm/prebuilt/linux-x86_64/bin/aarch64-linux-android21-clang"
           cargo test --manifest-path native/Cargo.toml
-          cargo build --manifest-path native/Cargo.toml
           cargo build --release --manifest-path native/Cargo.toml --target aarch64-linux-android
           mkdir -p app/src/main/assets
           cp native/target/aarch64-linux-android/release/fanctld app/src/main/assets/fanctld
           file app/src/main/assets/fanctld
           ls -l app/src/main/assets/fanctld
 
-      - name: Protocol smoke test (host daemon + fake pwm node)
+      - name: Protocol and ownership smoke test (isolated settings and PWM)
         run: python3 native/smoke_test.py
 
       - name: Java unit tests

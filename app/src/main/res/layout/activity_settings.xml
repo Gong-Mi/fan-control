@@ -59,9 +59,9 @@
         android:id="@+id/slider_interval"
         android:layout_width="match_parent"
         android:layout_height="wrap_content"
-        android:valueFrom="1"
-        android:valueTo="5"
-        android:stepSize="1" />
+        android:valueFrom="0.5"
+        android:valueTo="5.0"
+        android:stepSize="0.5" />
 
     <TextView
         android:id="@+id/tv_root_hint"

@@ -40,7 +40,7 @@ public final class Telemetry {
 
     private static final CopyOnWriteArrayList<Listener> LISTENERS = new CopyOnWriteArrayList<>();
     private static volatile Snapshot last = new Snapshot(
-            0, 0, 0, 0, Config.MODE_AUTO, Thermal.SLOT_CPU, false, false, false,
+            0, -1, 0, -1, Config.MODE_SYSTEM, Thermal.SLOT_CPU, false, false, false,
             0, "等待数据");
 
     private Telemetry() {}

@@ -11,6 +11,8 @@ import com.gongmi.fancontrol.core.Config;
 import com.google.android.material.materialswitch.MaterialSwitch;
 import com.google.android.material.slider.Slider;
 
+import java.util.Locale;
+
 public class SettingsActivity extends AppCompatActivity {
     @Override protected void onCreate(Bundle savedInstanceState) {
         super.onCreate(savedInstanceState);
@@ -32,12 +34,15 @@ public class SettingsActivity extends AppCompatActivity {
         screenOff.setOnCheckedChangeListener((v, checked) -> Config.setScreenOffStop(checked));
         charge.setOnCheckedChangeListener((v, checked) -> Config.setChargeBoost(checked));
 
-        long seconds = Math.max(1, Math.min(5, Config.intervalMs() / 1000));
+        interval.setValueFrom(0.5f);
+        interval.setValueTo(5.0f);
+        interval.setStepSize(0.5f);
+        float seconds = Math.max(0.5f, Math.min(5.0f, Math.round(Config.intervalMs() / 500f) * 0.5f));
         interval.setValue(seconds);
-        tvInterval.setText(seconds + ".0s");
+        tvInterval.setText(String.format(Locale.US, "%.1fs", seconds));
         interval.addOnChangeListener((slider, value, fromUser) -> {
-            tvInterval.setText(((int) value) + ".0s");
-            if (fromUser) Config.setIntervalMs(((int) value) * 1000L);
+            tvInterval.setText(String.format(Locale.US, "%.1fs", value));
+            if (fromUser) Config.setIntervalMs(Math.round(value * 1000L));
         });
 
         try {

@@ -34,7 +34,8 @@ public class FanWidget extends AppWidgetProvider {
         RemoteViews v = new RemoteViews(context.getPackageName(), R.layout.widget_fan);
         v.setTextViewText(R.id.widget_mode, modeName(mode));
         v.setTextViewText(R.id.widget_rpm, rpm > 0 ? rpm + " rpm" : "--");
-        v.setTextViewText(R.id.widget_temp, temp > 0 ? temp + "°C · " + pwm + "%" : "--");
+        v.setTextViewText(R.id.widget_temp, (temp > 0 ? temp + "°C" : "--") + " · "
+                + (pwm >= 0 ? pwm + "%" : "--"));
         Intent open = new Intent(context, MainActivity.class);
         PendingIntent pi = PendingIntent.getActivity(context, 20, open,
                 PendingIntent.FLAG_UPDATE_CURRENT | PendingIntent.FLAG_IMMUTABLE);

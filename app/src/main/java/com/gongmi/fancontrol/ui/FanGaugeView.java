@@ -81,7 +81,7 @@ public class FanGaugeView extends View {
         canvas.drawText("RPM", cx, cy + big.getTextSize() * 0.18f + dp(20), label);
 
         sub.setTextSize(dp(12));
-        String line = "PWM " + pwm + "%" + (temp > 0 ? "  ·  " + temp + "°C" : "");
+        String line = "PWM " + (pwm >= 0 ? pwm + "%" : "--") + (temp > 0 ? "  ·  " + temp + "°C" : "");
         canvas.drawText(line, cx, cy + radius + dp(30), sub);
 
         if (Math.abs(targetRpm - displayRpm) > 1f) {

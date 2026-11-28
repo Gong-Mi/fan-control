@@ -28,9 +28,6 @@ import com.gongmi.fancontrol.ui.MainActivity;
 import com.gongmi.fancontrol.util.Logs;
 import com.gongmi.fancontrol.widget.FanWidget;
 
-import java.util.ArrayList;
-import java.util.List;
-
 /**
  * Android-side supervisor. The control loop, thermal polling and PWM writes live
  * in the root-side `fanctld`; this service only forwards config, reads status
@@ -54,26 +51,24 @@ public class FanService extends Service {
 
     private HandlerThread thread;
     private Handler handler;
-    private final Object pendingLock = new Object();
-    private final List<Runnable> pending = new ArrayList<>();
+    private volatile boolean destroyed;
 
     private NativeDaemon daemon;
     private SpeedSensor speed;
     private PowerManager.WakeLock wakeLock;
 
     private boolean ready;
-    private boolean starting;
     private boolean rootOk;
     private boolean screenOff;
     private boolean charging;
     private boolean boostSent;
+    private boolean configPending = true;
+    private long lastConfigAttemptMs;
+    private long lastRenewMs;
     private long lastInterval;
 
-    private int mode = Config.MODE_AUTO;
+    private int mode = Config.MODE_SYSTEM;
     private int tempSlot = Thermal.SLOT_CPU;
-    private int lastPwm;
-    private int lastTemp;
-    private int lastTarget;
     private String note = "";
 
     private long lastNotifyMs;
@@ -85,18 +80,20 @@ public class FanService extends Service {
     private long lastDumpGen = -1;
 
     private static final long HISTORY_DUMP_MS = 60_000;
+    private static final long HISTORY_MAX_BYTES = 2L * 1024 * 1024;
+    private static final long EVENTS_MAX_BYTES = 256L * 1024;
     private static final String HISTORY_FILE = "history.csv";
     private static final String EVENTS_FILE = "events.csv";
 
     private final Runnable tick = new Runnable() {
         @Override public void run() {
-            if (!ready) return;
+            if (!ready || destroyed) return;
             try {
                 sample();
             } catch (Exception e) {
                 Logs.e("Service", "tick 异常: " + e);
             } finally {
-                if (handler != null) {
+                if (ready && !destroyed) {
                     handler.postDelayed(this, Math.max(500, Config.intervalMs()));
                 }
             }
@@ -105,8 +102,12 @@ public class FanService extends Service {
 
     private final BroadcastReceiver screenReceiver = new BroadcastReceiver() {
         @Override public void onReceive(Context context, Intent intent) {
-            if (Intent.ACTION_SCREEN_OFF.equals(intent.getAction())) onScreenOff();
-            else if (Intent.ACTION_SCREEN_ON.equals(intent.getAction())) onScreenOn();
+            final String action = intent.getAction();
+            handler.post(() -> {
+                if (!ready || destroyed) return;
+                if (Intent.ACTION_SCREEN_OFF.equals(action)) onScreenOff();
+                else if (Intent.ACTION_SCREEN_ON.equals(action)) onScreenOn();
+            });
         }
     };
 
@@ -144,20 +145,19 @@ public class FanService extends Service {
     }
 
     @Override public int onStartCommand(Intent intent, int flags, int startId) {
-        String action = intent == null ? null : intent.getAction();
-        if (ACTION_STOP.equals(action)) {
-            stopControl();
-            stopSelf();
-            return START_NOT_STICKY;
-        }
-        ensureControl();
-        if (intent != null && action != null) {
-            final Intent copy = new Intent(intent);
-            postWhenReady(new Runnable() {
-                @Override public void run() { handleAction(copy); }
-            });
-        }
-        return START_STICKY;
+        final Intent command = intent == null ? null : new Intent(intent);
+        final String action = command == null ? null : command.getAction();
+        handler.post(() -> {
+            if (destroyed) return;
+            if (ACTION_STOP.equals(action)) {
+                stopRequested();
+                stopSelfResult(startId);
+                return;
+            }
+            ensureControl(ACTION_START.equals(action));
+            if (command != null) handleAction(command);
+        });
+        return ACTION_STOP.equals(action) ? START_NOT_STICKY : START_STICKY;
     }
 
     private void handleAction(Intent intent) {
@@ -172,8 +172,9 @@ public class FanService extends Service {
                 setManualPwm(intent.getIntExtra(EXTRA_PWM, Config.PRESET_SILENT));
                 break;
             case ACTION_RELOAD:
-                sendConfig();
-                note = "配置已重载";
+                configPending = true;
+                lastConfigAttemptMs = 0;
+                if (rootOk) sendConfig();
                 break;
             case ACTION_RETRY_ROOT:
                 retryRoot();
@@ -183,90 +184,63 @@ public class FanService extends Service {
         }
     }
 
-    private void ensureControl() {
-        if (ready || starting) return;
-        starting = true;
-        handler.post(new Runnable() {
-            @Override public void run() {
-                daemon = new NativeDaemon(FanService.this);
-                rootOk = daemon.ensureStarted();
-                if (rootOk) {
-                    sendConfig();
-                } else {
-                    note = "fanctld 启动失败（Root？）";
-                    Logs.e("Service", note);
-                }
-
-                speed = new SpeedSensor();
-                if (!speed.start(FanService.this, null)) {
-                    Logs.w("Service", "风扇转速传感器不可用");
-                }
-
-                ready = true;
-                starting = false;
-                sRunning = true;
-                Config.setControlRunning(true);
-                if (wakeLock != null) wakeLock.acquire();
-
-                synchronized (pendingLock) {
-                    for (Runnable r : pending) handler.post(r);
-                    pending.clear();
-                }
-                restartTick();
-            }
-        });
-    }
-
-    private void postWhenReady(Runnable r) {
+    private void ensureControl(boolean allowLaunch) {
         if (ready) {
-            handler.post(r);
+            if (allowLaunch && !rootOk) retryRoot();
             return;
         }
-        synchronized (pendingLock) {
-            if (ready) handler.post(r);
-            else pending.add(r);
-        }
+        PowerManager pm = (PowerManager) getSystemService(POWER_SERVICE);
+        screenOff = pm != null && !pm.isInteractive();
+        daemon = new NativeDaemon(this);
+        rootOk = daemon.ensureStarted(allowLaunch);
+        if (destroyed) return;
+        configPending = true;
+        speed = new SpeedSensor();
+        if (!speed.start(this, null)) Logs.w("Service", "风扇转速传感器不可用");
+        ready = true;
+        sRunning = true;
+        Config.setControlRunning(true);
+        syncWakeLock();
+        restartTick();
+    }
+
+    /** Set the persisted PWM in the same request that puts manual mode into effect. */
+    static String modeCommand(int mode, int pwm) {
+        return mode == Config.MODE_MANUAL ? "MODE manual " + Math.max(0, Math.min(100, pwm))
+                : "MODE " + daemonModeName(mode);
     }
 
     private void sendConfig() {
-        if (daemon == null) return;
-        boolean ok = true;
-        String r = daemon.command("CURVE " + Config.curve().serialize());
-        if (!sendOk(r)) { ok = false; Logs.w("Service", "CURVE 下发失败: " + r); }
-        r = daemon.command("SLOT " + Config.tempSlot());
-        if (!sendOk(r)) { ok = false; Logs.w("Service", "SLOT 下发失败: " + r); }
+        if (daemon == null || destroyed) return;
+        lastConfigAttemptMs = SystemClock.elapsedRealtime();
+        boolean ok = sendOk(daemon.command("CURVE " + Config.curve().serialize()));
+        if (!sendOk(daemon.command("SLOT " + Config.tempSlot()))) {
+            Logs.w("Service", "请求的温度槽不可用，保留 daemon 的回退槽");
+        }
         lastInterval = Config.intervalMs();
-        r = daemon.command("INTERVAL " + lastInterval);
-        if (!sendOk(r)) { ok = false; Logs.w("Service", "INTERVAL 下发失败: " + r); }
-        mode = Config.mode();
-        r = daemon.command("MODE " + daemonModeName(mode));
-        if (!sendOk(r)) { ok = false; Logs.w("Service", "MODE 下发失败: " + r); }
-        if (!ok) note = "配置下发失败";
-        // daemon 里 boost/suspended 是锁存标志，可能残留自上一轮会话
-        // （如充电加速、息屏停转后 app 进程被杀）。app 侧意图是唯一事实源，
-        // 重连时全部按当前配置重新声明一遍。
-        resyncLatches();
+        ok &= sendOk(daemon.command("INTERVAL " + lastInterval));
+        updateCharging();
+        int desired = Config.mode();
+        boolean wantBoost = Config.chargeBoost() && charging && desired != Config.MODE_SYSTEM;
+        ok &= sendOk(daemon.command("BOOST " + (wantBoost ? "on" : "off")));
+        ok &= sendOk(daemon.command(Config.screenOffStop() && screenOff && desired != Config.MODE_SYSTEM
+                ? "SUSPEND" : "RESUME"));
+        boostSent = wantBoost;
+        if (destroyed) return;
+        if (ok || desired == Config.MODE_SYSTEM) {
+            String result = daemon.command(modeCommand(desired, Config.manualPwm()));
+            boolean modeOk = sendOk(result);
+            configPending = !modeOk;
+            note = modeOk ? "" : (desired == Config.MODE_SYSTEM ? "未确认交还系统" : "未确认接管风扇");
+        } else {
+            configPending = true;
+            note = "配置未下发，未申请接管";
+        }
+        lastRenewMs = 0;
     }
 
     private static boolean sendOk(String r) {
         return r != null && r.startsWith("OK");
-    }
-
-    /** Push the app-side latch intent to the daemon after (re)connect. */
-    private void resyncLatches() {
-        if (daemon == null) return;
-        // 重连时 charging 还是上电初值，必须现取，否则充电加速会丢一帧。
-        updateCharging();
-        boolean wantBoost = Config.chargeBoost() && charging && mode != Config.MODE_SYSTEM;
-        boostSent = wantBoost;
-        daemon.command("BOOST " + (wantBoost ? "on" : "off"));
-        // 息屏停转生效中进程被杀又重连时，不能无条件 RESUME——下一次
-        // SCREEN_OFF 可能永远不来，风扇会在息屏时全速转。
-        if (Config.screenOffStop() && screenOff) {
-            daemon.command("SUSPEND");
-        } else {
-            daemon.command("RESUME");
-        }
     }
 
     private void updateCharging() {
@@ -276,42 +250,27 @@ public class FanService extends Service {
                 || bstatus == BatteryManager.BATTERY_STATUS_FULL;
     }
 
-    /** 只由用户显式触发；清掉冷却后再拉一次 su。 */
+    /** Only an explicit user action can ask for another su launch. */
     private void retryRoot() {
-        if (daemon == null) return;
-        daemon.resetBackoff();
-        if (daemon.ensureStarted()) {
-            rootOk = true;
-            sendConfig();
-            note = "Root 已授权";
-        } else {
-            note = daemon.isStarting() ? "等待 Root 授权" : "Root 未授权";
-        }
+        if (daemon == null || destroyed) return;
+        rootOk = daemon.ensureStarted(true);
+        configPending = true;
+        lastConfigAttemptMs = 0;
+        if (!rootOk) note = daemon.problem();
+        syncWakeLock();
+        restartTick();
     }
 
     private void setMode(int newMode) {
-        mode = newMode;
         Config.setMode(newMode);
-        if (daemon != null) {
-            String r = daemon.command("MODE " + daemonModeName(newMode));
-            if (!sendOk(r)) note = "模式下发失败";
-        }
+        configPending = true;
+        lastConfigAttemptMs = 0;
         restartTick();
     }
 
     private void setManualPwm(int pwm) {
-        int value = Math.max(0, Math.min(100, pwm));
-        Config.setManualPwm(value);
-        Config.setMode(Config.MODE_MANUAL);
-        mode = Config.MODE_MANUAL;
-        if (daemon != null) {
-            String r = daemon.command("PWM " + value);
-            if (sendOk(r)) {
-                r = daemon.command("MODE manual");
-            }
-            if (!sendOk(r)) note = "转速下发失败";
-        }
-        restartTick();
+        Config.setManualPwm(pwm);
+        setMode(Config.MODE_MANUAL);
     }
 
     private void restartTick() {
@@ -323,32 +282,48 @@ public class FanService extends Service {
     private void sample() {
         long now = SystemClock.elapsedRealtime();
 
-        if (!rootOk) {
-            if (daemon != null && daemon.ensureStarted()) {
-                rootOk = true;
-                sendConfig();
+        if (!rootOk && daemon != null) {
+            rootOk = daemon.ensureStarted(false);
+            if (rootOk) {
+                configPending = true;
+                lastConfigAttemptMs = 0;
             } else {
-                note = daemon != null && daemon.isStarting()
-                        ? "等待 Root 授权" : "Root 未授权（点状态重试）";
+                note = daemon.problem();
             }
         }
         NativeDaemon.Status status = rootOk && daemon != null ? daemon.status() : null;
         if (status == null) {
+            if (rootOk) note = "fanctld 无响应，正在尝试重连";
             rootOk = false;
-            note = "fanctld 无响应";
+            mode = Config.MODE_SYSTEM;
+            syncWakeLock();
             int rpm = speed == null ? 0 : Math.max(0, speed.lastRpm());
             boolean fresh = speed != null && speed.fresh();
-            Telemetry.publish(new Telemetry.Snapshot(rpm, 0, 0, 0, mode, tempSlot,
+            Telemetry.publish(new Telemetry.Snapshot(fresh ? rpm : 0, -1, 0, -1, mode, tempSlot,
                     false, fresh, false, System.currentTimeMillis(), note));
+            updateForeground(now, 0, -1, 0, -1, note);
+            if (now - lastWidgetMs >= 2000) {
+                lastWidgetMs = now;
+                FanWidget.updateAll(this, 0, -1, 0, mode);
+            }
             return;
         }
-
-        rootOk = true;
+        if (configPending && now - lastConfigAttemptMs >= 3000
+                && !"release_pending".equals(status.owner) && !"taking_over".equals(status.owner)) {
+            sendConfig();
+            // Publish and renew only the state read after the request settled.
+            return;
+        }
         mode = modeFromName(status.mode);
         tempSlot = status.slot;
-        lastPwm = status.pwm;
-        lastTemp = status.temp;
-        lastTarget = status.target;
+        syncWakeLock();
+        if ("daemon".equals(status.owner) && Config.mode() != Config.MODE_SYSTEM
+                && now - lastRenewMs >= 5_000) {
+            lastRenewMs = now;
+            String ack = daemon.command("RENEW");
+            if (!sendOk(ack)) note = "控制租约未续期";
+            else if ("控制租约未续期".equals(note)) note = "";
+        }
 
         int rpm = speed == null ? 0 : Math.max(0, speed.lastRpm());
         boolean fresh = speed != null && speed.fresh();
@@ -369,22 +344,29 @@ public class FanService extends Service {
             daemon.command("INTERVAL " + lastInterval);
         }
 
+        String shown = switch (status.owner) {
+            case "release_pending" -> "正在尝试交还系统，尚未确认";
+            case "taking_over" -> "正在确认接管，尚未完成";
+            default -> !note.isEmpty() ? note : status.note;
+        };
         Telemetry.publish(new Telemetry.Snapshot(
-                rpm, status.pwm, status.temp, Math.max(0, status.target),
+                rpm, status.pwm, status.temp, status.target,
                 mode, status.slot, status.tempValid, fresh, true,
-                System.currentTimeMillis(), status.note));
-
-        if (now - lastNotifyMs >= 1000) {
-            lastNotifyMs = now;
-            startForeground(NOTIFY_ID, buildNotification(
-                    rpm, status.pwm, status.temp, status.target, status.note));
-        }
+                System.currentTimeMillis(), shown));
+        updateForeground(now, rpm, status.pwm, status.temp, status.target, shown);
         if (now - lastWidgetMs >= 2000) {
             lastWidgetMs = now;
             FanWidget.updateAll(this, rpm, status.pwm, status.temp, mode);
         }
 
         maybeDumpHistory();
+    }
+
+    private void updateForeground(long now, int rpm, int pwm, int temp, int target, String message) {
+        if (!destroyed && now - lastNotifyMs >= 1000) {
+            lastNotifyMs = now;
+            startForeground(NOTIFY_ID, buildNotification(rpm, pwm, temp, target, message));
+        }
     }
 
     /**
@@ -413,6 +395,7 @@ public class FanService extends Service {
             java.util.List<String> hist = daemon.history(120);
             if (hist != null && !hist.isEmpty()) {
                 java.io.File f = new java.io.File(getFilesDir(), HISTORY_FILE);
+                rotateIfLarge(f, HISTORY_MAX_BYTES);
                 boolean writeHeader = !f.exists() || f.length() == 0;
                 try (java.io.FileOutputStream fos = new java.io.FileOutputStream(f, true)) {
                     if (writeHeader) {
@@ -421,7 +404,7 @@ public class FanService extends Service {
                     for (String l : hist) {
                         long t = parseDaemonT(l);
                         if (t >= 0 && t <= lastDumpedHistT) continue;
-                        fos.write((wall + "," + gen + "," + l + "\n").getBytes());
+                        fos.write((formatHistoryCsv(wall, gen, l) + "\n").getBytes());
                         if (t >= 0) lastDumpedHistT = t;
                     }
                 }
@@ -429,6 +412,7 @@ public class FanService extends Service {
             java.util.List<String> evs = daemon.events(128);
             if (evs != null && !evs.isEmpty()) {
                 java.io.File f = new java.io.File(getFilesDir(), EVENTS_FILE);
+                rotateIfLarge(f, EVENTS_MAX_BYTES);
                 boolean writeHeader = !f.exists() || f.length() == 0;
                 try (java.io.FileOutputStream fos = new java.io.FileOutputStream(f, true)) {
                     if (writeHeader) fos.write("wall_ms,gen,daemon_t,event,detail\n".getBytes());
@@ -439,7 +423,7 @@ public class FanService extends Service {
                     }
                     for (int i = start; i < evs.size(); i++) {
                         String l = evs.get(i);
-                        fos.write((wall + "," + gen + "," + l + "\n").getBytes());
+                        fos.write((formatEventCsv(wall, gen, l) + "\n").getBytes());
                         lastDumpedEvent = l;
                     }
                 }
@@ -447,6 +431,50 @@ public class FanService extends Service {
         } catch (Exception e) {
             Logs.w("Service", "历史落盘失败: " + e.getMessage());
         }
+    }
+
+    private static void rotateIfLarge(java.io.File f, long maxBytes) {
+        if (f.exists() && f.length() > maxBytes) {
+            java.io.File backup = new java.io.File(f.getParentFile(), f.getName() + ".1");
+            if (backup.exists()) backup.delete();
+            if (!f.renameTo(backup)) f.delete();
+        }
+    }
+
+    private static String formatHistoryCsv(long wall, long gen, String line) {
+        String t = "", tm = "", pwm = "", noteVal = "", profile = "";
+        for (String tok : line.split(" ")) {
+            int eq = tok.indexOf('=');
+            if (eq <= 0) continue;
+            String k = tok.substring(0, eq);
+            String v = tok.substring(eq + 1);
+            switch (k) {
+                case "t": t = v; break;
+                case "tm": tm = v; break;
+                case "pwm": pwm = v; break;
+                case "note": noteVal = v; break;
+                case "p": profile = v; break;
+                default: break;
+            }
+        }
+        return wall + "," + gen + "," + t + "," + tm + "," + pwm + "," + noteVal + "," + profile;
+    }
+
+    private static String formatEventCsv(long wall, long gen, String line) {
+        String t = "", ev = "", d = "";
+        for (String tok : line.split(" ")) {
+            int eq = tok.indexOf('=');
+            if (eq <= 0) continue;
+            String k = tok.substring(0, eq);
+            String v = tok.substring(eq + 1);
+            switch (k) {
+                case "t": t = v; break;
+                case "ev": ev = v; break;
+                case "d": d = v; break;
+                default: break;
+            }
+        }
+        return wall + "," + gen + "," + t + "," + ev + "," + d;
     }
 
     /** Leading "t=<millis>" of a daemon CSV line, -1 when unparseable. */
@@ -461,36 +489,58 @@ public class FanService extends Service {
         }
     }
 
+    private void syncWakeLock() {
+        if (wakeLock == null) return;
+        boolean need = ready && !destroyed && rootOk && mode != Config.MODE_SYSTEM
+                && !(Config.screenOffStop() && screenOff);
+        if (need && !wakeLock.isHeld()) wakeLock.acquire();
+        else if (!need && wakeLock.isHeld()) wakeLock.release();
+    }
+
     private void onScreenOff() {
         screenOff = true;
         if (Config.screenOffStop() && mode != Config.MODE_SYSTEM && daemon != null) {
-            daemon.command("SUSPEND");
-            note = "息屏停转";
+            if (sendOk(daemon.command("SUSPEND"))) note = "息屏停转";
         }
+        syncWakeLock();
     }
 
     private void onScreenOn() {
         screenOff = false;
         if (daemon != null) daemon.command("RESUME");
+        if ("息屏停转".equals(note)) note = "";
+        syncWakeLock();
     }
 
-    private void stopControl() {
+    private void stopRequested() {
+        // No STOP and no new su: release the lease and keep the daemon usable.
+        boolean released = daemon != null && daemon.ensureStarted(false)
+                && "OK mode=system".equals(daemon.command("MODE system"));
+        cleanup();
+        Telemetry.publish(new Telemetry.Snapshot(0, -1, 0, -1, Config.MODE_SYSTEM, tempSlot,
+                false, false, false, System.currentTimeMillis(),
+                released ? "已交还系统" : "已停止续约，未确认交还系统"));
+    }
+
+    private void cleanup() {
         ready = false;
         sRunning = false;
         Config.setControlRunning(false);
-        if (handler != null) handler.removeCallbacks(tick);
-        if (speed != null) speed.stop();
-        if (daemon != null) daemon.stop();
+        handler.removeCallbacks(tick);
+        if (speed != null) { speed.stop(); speed = null; }
+        if (daemon != null) { daemon.disconnect(); daemon = null; }
         if (wakeLock != null && wakeLock.isHeld()) wakeLock.release();
-        Telemetry.publish(new Telemetry.Snapshot(0, 0, 0, 0, mode, tempSlot,
-                false, false, rootOk, System.currentTimeMillis(), "已停止"));
-        Logs.i("Service", "控制已停止");
     }
 
     @Override public void onDestroy() {
+        destroyed = true;
         try { unregisterReceiver(screenReceiver); } catch (Exception ignored) {}
-        stopControl();
-        if (thread != null) thread.quitSafely();
+        HandlerThread worker = thread;
+        handler.post(() -> {
+            // The isolated root service may still be serving other readers.
+            cleanup();
+            worker.quitSafely();
+        });
         super.onDestroy();
     }
 
@@ -511,24 +561,24 @@ public class FanService extends Service {
         PendingIntent content = PendingIntent.getActivity(this, 10, open,
                 PendingIntent.FLAG_UPDATE_CURRENT | PendingIntent.FLAG_IMMUTABLE);
 
-        PendingIntent piAuto = PendingIntent.getService(this, 11,
+        PendingIntent piAuto = PendingIntent.getForegroundService(this, 11,
                 new Intent(this, FanService.class).setAction(ACTION_SET_MODE)
                         .putExtra(EXTRA_MODE, Config.MODE_AUTO),
                 PendingIntent.FLAG_UPDATE_CURRENT | PendingIntent.FLAG_IMMUTABLE);
-        PendingIntent piMax = PendingIntent.getService(this, 12,
+        PendingIntent piMax = PendingIntent.getForegroundService(this, 12,
                 new Intent(this, FanService.class).setAction(ACTION_SET_PRESET)
                         .putExtra(EXTRA_PWM, Config.PRESET_MAX),
                 PendingIntent.FLAG_UPDATE_CURRENT | PendingIntent.FLAG_IMMUTABLE);
-        PendingIntent piOff = PendingIntent.getService(this, 13,
+        PendingIntent piOff = PendingIntent.getForegroundService(this, 13,
                 new Intent(this, FanService.class).setAction(ACTION_SET_PRESET)
                         .putExtra(EXTRA_PWM, Config.PRESET_OFF),
                 PendingIntent.FLAG_UPDATE_CURRENT | PendingIntent.FLAG_IMMUTABLE);
 
         String title = rpm > 0
-                ? rpm + " rpm · " + pwm + "% · " + temp + "°C"
+                ? rpm + " rpm · " + (pwm >= 0 ? pwm + "%" : "PWM --") + " · " + temp + "°C"
                 : (note == null || note.isEmpty() ? "风扇控制运行中" : note);
         String text = modeName(mode) + (temp > 0 ? " · " + temp + "°C" : "")
-                + (target > 0 ? " · 目标 " + target + "%" : "");
+                + (target >= 0 ? " · 目标 " + target + "%" : "");
 
         return new NotificationCompat.Builder(this, CHANNEL_ID)
                 .setSmallIcon(R.drawable.ic_stat_fan)

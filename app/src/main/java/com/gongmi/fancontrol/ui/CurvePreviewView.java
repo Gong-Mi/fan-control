@@ -16,6 +16,8 @@ import com.gongmi.fancontrol.core.Curve;
 public class CurvePreviewView extends View {
     private final Paint line = new Paint(Paint.ANTI_ALIAS_FLAG);
     private final Paint fill = new Paint(Paint.ANTI_ALIAS_FLAG);
+    private final Paint whineFill = new Paint(Paint.ANTI_ALIAS_FLAG);
+    private final Paint whineText = new Paint(Paint.ANTI_ALIAS_FLAG);
     private final Paint dot = new Paint(Paint.ANTI_ALIAS_FLAG);
     private final Paint grid = new Paint(Paint.ANTI_ALIAS_FLAG);
     private final Path path = new Path();
@@ -30,6 +32,11 @@ public class CurvePreviewView extends View {
         line.setColor(ContextCompat.getColor(context, R.color.accent));
         fill.setStyle(Paint.Style.FILL);
         fill.setColor(0x2235D0E0);
+        whineFill.setStyle(Paint.Style.FILL);
+        whineFill.setColor(0x24FF5252);
+        whineText.setColor(0xCCFF6E6E);
+        whineText.setTextSize(dp(8));
+        whineText.setTextAlign(Paint.Align.RIGHT);
         dot.setColor(ContextCompat.getColor(context, R.color.text_primary));
         grid.setColor(ContextCompat.getColor(context, R.color.stroke));
         grid.setStrokeWidth(dp(1));
@@ -52,6 +59,10 @@ public class CurvePreviewView extends View {
         float right = getWidth() - dp(4);
         float bottom = getHeight() - dp(4);
         if (right <= left || bottom <= top) return;
+
+        float y30 = mapPwm(30, top, bottom);
+        canvas.drawRect(left, y30, right, bottom, whineFill);
+        canvas.drawText("电啸区", right - dp(4), bottom - dp(3), whineText);
 
         for (int i = 0; i <= 4; i++) {
             float y = top + (bottom - top) * i / 4f;

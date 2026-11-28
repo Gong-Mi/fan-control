@@ -71,7 +71,7 @@ public class MainActivity extends AppCompatActivity implements Telemetry.Listene
         setupPower();
 
         sliderPwm.setValue(Config.manualPwm());
-        tvManualValue.setText(Config.manualPwm() + "%");
+        renderManualPwm(Config.manualPwm());
         curvePreview.setCurve(Config.curve());
         askNotificationPermission();
         update(Telemetry.get());
@@ -93,7 +93,7 @@ public class MainActivity extends AppCompatActivity implements Telemetry.Listene
     private void setupSlider() {
         sliderPwm.addOnChangeListener((slider, value, fromUser) -> {
             if (!fromUser) return;
-            tvManualValue.setText(((int) value) + "%");
+            renderManualPwm(Math.round(value));
         });
         sliderPwm.addOnSliderTouchListener(new Slider.OnSliderTouchListener() {
             @Override public void onStartTrackingTouch(@NonNull Slider slider) {
@@ -122,7 +122,7 @@ public class MainActivity extends AppCompatActivity implements Telemetry.Listene
         findViewById(viewId).setOnClickListener(v -> {
             Config.setManualPwm(pwm);
             sliderPwm.setValue(pwm);
-            tvManualValue.setText(pwm + "%");
+            renderManualPwm(pwm);
             startService(sendAction(FanService.ACTION_SET_PRESET)
                     .putExtra(FanService.EXTRA_PWM, pwm));
         });
@@ -135,7 +135,8 @@ public class MainActivity extends AppCompatActivity implements Telemetry.Listene
             } else {
                 FanService.start(this);
             }
-            handler.postDelayed(this::syncPowerButton, 700);
+            handler.postDelayed(this::syncPowerButton, 250);
+            handler.postDelayed(this::syncPowerButton, 1200);
         });
     }
 
@@ -196,7 +197,7 @@ public class MainActivity extends AppCompatActivity implements Telemetry.Listene
         if (s.tempSlot >= 0 && s.tempSlot < Thermal.SLOT_COUNT) {
             tvTempSlot.setText(Thermal.SLOT_NAMES[s.tempSlot]);
         }
-        tvCurveTarget.setText(s.temperatureValid && s.targetPwm > 0
+        tvCurveTarget.setText(s.temperatureValid && s.targetPwm >= 0
                 ? "目标 " + s.targetPwm + "%" : "--");
 
         curvePreview.setCurve(Config.curve());
@@ -215,16 +216,27 @@ public class MainActivity extends AppCompatActivity implements Telemetry.Listene
         if (!sliderTouching) {
             int manual = Config.manualPwm();
             if (Math.round(sliderPwm.getValue()) != manual) sliderPwm.setValue(manual);
-            tvManualValue.setText(manual + "%");
+            renderManualPwm(manual);
         }
 
         String status = "Root: " + (s.rootOk ? "OK" : "不可用（点此重试）") + "\n"
                 + "转速源: " + (s.speedFresh ? "传感器" : "无数据") + "\n"
-                + "PWM: " + s.pwm + "%   目标: " + (s.targetPwm > 0 ? s.targetPwm + "%" : "--") + "\n"
+                + "PWM: " + (s.pwm >= 0 ? s.pwm + "%" : "--")
+                + "   目标: " + (s.targetPwm >= 0 ? s.targetPwm + "%" : "--") + "\n"
                 + "间隔: " + Config.intervalMs() + "ms\n"
                 + "状态: " + s.note;
         tvStatus.setText(status);
         syncPowerButton();
+    }
+
+    private void renderManualPwm(int pwm) {
+        if (pwm > 0 && pwm < 30) {
+            tvManualValue.setText(pwm + "% · 马达电啸刺耳");
+            tvManualValue.setTextColor(0xFFFF6E6E);
+        } else {
+            tvManualValue.setText(pwm + "%");
+            tvManualValue.setTextColor(ContextCompat.getColor(this, R.color.text_primary));
+        }
     }
 
     private void syncPowerButton() {
